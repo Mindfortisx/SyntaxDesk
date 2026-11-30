@@ -1,11 +1,11 @@
 {
   "name": "syntaxdesk",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "Local-first English deep-reading workbench for technical docs and academic papers (macOS / Windows / Linux)",
   "license": "MIT",
-  "author": "MindfortisX",
+  "author": "Mindfortisx <326082045+Mindfortisx@users.noreply.github.com>",
   "homepage": "https://github.com/MindfortisX/SyntaxDesk#readme",
   "repository": {
     "type": "git",
@@ -137,6 +137,7 @@
     "linux": {
       "category": "Education",
       "icon": "build/icon.png",
+      "maintainer": "Mindfortisx <326082045+Mindfortisx@users.noreply.github.com>",
       "target": [
         {
           "target": "AppImage",
