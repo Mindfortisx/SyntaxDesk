@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SyntaxDesk 一键精读助手</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        width: 344px;
+        background: #faf7f2;
+        color: #22201d;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+        padding: 14px;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .brand {
+        font-size: 14px;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .badge {
+        font-size: 10px;
+        background: #fef3c7;
+        color: #92400e;
+        padding: 2px 6px;
+        border-radius: 6px;
+        font-weight: 600;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #e7e5e4;
+        border-radius: 12px;
+        padding: 12px;
+      }
+      .url-box {
+        font-size: 11px;
+        color: #78716c;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-bottom: 10px;
+      }
+      label {
+        display: block;
+        font-size: 11px;
+        font-weight: 600;
+        color: #44403c;
+        margin-bottom: 4px;
+      }
+      input[type="text"] {
+        width: 100%;
+        border: 1px solid #d6d3d1;
+        border-radius: 8px;
+        padding: 7px 9px;
+        font-size: 12px;
+        color: #1c1917;
+        background: #fafaf9;
+        outline: none;
+      }
+      input[type="text"]:focus {
+        border-color: #d97706;
+        background: #ffffff;
+      }
+      .actions {
+        margin-top: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      button {
+        border: none;
+        border-radius: 9px;
+        padding: 9px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: opacity 0.15s, background 0.15s;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .btn-primary {
+        background: #1c1917;
+        color: #ffffff;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: #292524;
+      }
+      .btn-secondary {
+        background: #fef3c7;
+        color: #78350f;
+        border: 1px solid #fde68a;
+      }
+      .btn-secondary:hover:not(:disabled) {
+        background: #fde68a;
+      }
+      .status {
+        margin-top: 10px;
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 11px;
+        line-height: 1.45;
+        display: none;
+      }
+      .status.error {
+        display: block;
+        background: #fff1f2;
+        color: #be123c;
+        border: 1px solid #fecdd3;
+      }
+      .status.info {
+        display: block;
+        background: #f0fdf4;
+        color: #166534;
+        border: 1px solid #bbf7d0;
+      }
+      details {
+        margin-top: 10px;
+        font-size: 11px;
+        color: #57534e;
+      }
+      summary {
+        cursor: pointer;
+        user-select: none;
+      }
+      .config-grid {
+        margin-top: 8px;
+        display: grid;
+        gap: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div class="brand">
+        <span>SyntaxDesk 一键精读</span>
+        <span class="badge">伴侣扩展</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div id="pageUrl" class="url-box">正在读取当前标签页...</div>
+
+      <label for="titleInput">导入标题</label>
+      <input id="titleInput" type="text" placeholder="页面标题" />
+
+      <div class="actions">
+        <button id="sendPageBtn" class="btn-primary" type="button">发送当前整页到 SyntaxDesk</button>
+        <button id="sendSelectionBtn" class="btn-secondary" type="button" style="display: none">
+          仅发送当前选中文本
+        </button>
+      </div>
+
+      <div id="statusBox" class="status"></div>
+    </div>
+
+    <details>
+      <summary>本地服务地址设置</summary>
+      <div class="config-grid">
+        <div>
+          <label for="apiBaseInput">后端 API 地址</label>
+          <input id="apiBaseInput" type="text" />
+        </div>
+        <div>
+          <label for="webBaseInput">前端工作台地址</label>
+          <input id="webBaseInput" type="text" />
+        </div>
+      </div>
+    </details>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

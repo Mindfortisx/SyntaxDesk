@@ -1,0 +1,883 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { getDataDir, getDefaultDbPath } from './paths.js';
+import type {
+  AppSettings,
+  BookmarkCreateInput,
+  BookmarkItem,
+  DictStats,
+  DocumentBlock,
+  DocumentChapter,
+  DocumentDetail,
+  DocumentSourceType,
+  DocumentSummary,
+  MasteredWordItem,
+  NoteCreateInput,
+  NoteItem,
+  NoteUpdateInput,
+} from '../shared/types.js';
+import { countEnglishWords, countSentences, parsePlainTextToBlocks } from './services/ingest.js';
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  analysisMode: 'light_ondemand',
+  engineMode: 'hybrid_saving',
+  llmProvider: 'openai_compat',
+  openaiBaseUrl: 'https://api.deepseek.com/v1',
+  openaiApiKey: '',
+  openaiModel: 'deepseek-chat',
+  geminiApiKey: '',
+  geminiModel: 'gemini-2.5-flash',
+  defaultVocabFilter: 'hide_basic',
+  speechRate: 1.0,
+  speechVoice: '',
+  ocrMode: process.platform === 'darwin' ? 'mac_vision' : 'cloud_vlm',
+  hybridTtsEngine: 'edge',
+  edgeTtsVoice: 'en-US-AriaNeural',
+  cloudTtsBaseUrl: '',
+  cloudTtsApiKey: '',
+  cloudTtsModel: 'tts-1',
+  cloudTtsVoice: 'alloy',
+  shortcutToggleNotes: 'Mod+J',
+};
+
+const SAMPLE_ARTICLE_TITLE = 'How Deep Reading Reshapes Analytical Thinking';
+const SAMPLE_ARTICLE_TEXT = `# How Deep Reading Reshapes Analytical Thinking
+
+In an era dominated by rapid scrolling, deep reading has become an increasingly deliberate discipline. Researchers who have investigated cognitive habits across universities argue that sustained attention allows readers to evaluate complex arguments rather than merely absorbing isolated headlines.
+
+When students encounter unfamiliar academic prose, they often struggle not because individual words are completely obscure, but because subordinate clauses suspend the main point across several lines. By breaking a dense sentence into its core subject, verb, and modifiers, a learner gradually builds the structural intuition required for fluent comprehension.
+
+Consider how urban planners have redesigned coastal cities over the past two decades. Although concrete seawalls initially seemed like the most straightforward defense against rising tides, engineers later realized that restored wetlands could absorb storm surges far more effectively while simultaneously reviving local ecosystems.`;
+
+/** 初始化 SQLite 数据库连接，建表并执行兼容老库的无损字段迁移。 */
+export function createDatabase(dbPath: string): DatabaseSync {
+  if (dbPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS dictionary (
+      word TEXT PRIMARY KEY,
+      phonetic TEXT NOT NULL DEFAULT '',
+      definition TEXT NOT NULL DEFAULT '',
+      translation TEXT NOT NULL DEFAULT '',
+      pos TEXT NOT NULL DEFAULT '',
+      collins INTEGER NOT NULL DEFAULT 0,
+      oxford INTEGER NOT NULL DEFAULT 0,
+      tag TEXT NOT NULL DEFAULT '',
+      bnc INTEGER NOT NULL DEFAULT 0,
+      frq INTEGER NOT NULL DEFAULT 0,
+      exchange TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_dictionary_tag ON dictionary(tag);
+
+    CREATE TABLE IF NOT EXISTS documents (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      source_ref TEXT NOT NULL DEFAULT '',
+      blocks_json TEXT NOT NULL,
+      chapters_json TEXT NOT NULL DEFAULT '[]',
+      word_count INTEGER NOT NULL DEFAULT 0,
+      sentence_count INTEGER NOT NULL DEFAULT 0,
+      progress_ratio REAL NOT NULL DEFAULT 0,
+      last_sentence_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS analysis_cache (
+      cache_key TEXT PRIMARY KEY,
+      document_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS mastered_words (
+      lemma TEXT PRIMARY KEY,
+      word_sample TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS bookmarks (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      key_text TEXT NOT NULL,
+      lemma TEXT,
+      phonetic TEXT,
+      verb_info TEXT,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      sentence_text TEXT NOT NULL,
+      document_id TEXT NOT NULL,
+      document_title TEXT NOT NULL,
+      sentence_id TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      srs_interval INTEGER NOT NULL DEFAULT 0,
+      srs_repetitions INTEGER NOT NULL DEFAULT 0,
+      srs_ease REAL NOT NULL DEFAULT 2.5,
+      srs_next_review_at TEXT NOT NULL DEFAULT '',
+      srs_last_reviewed_at TEXT,
+      srs_lapses INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_bookmarks_kind ON bookmarks(kind);
+    CREATE INDEX IF NOT EXISTS idx_bookmarks_doc ON bookmarks(document_id);
+
+    CREATE TABLE IF NOT EXISTS review_logs (
+      id TEXT PRIMARY KEY,
+      bookmark_id TEXT NOT NULL,
+      rating TEXT NOT NULL,
+      interval_before INTEGER NOT NULL DEFAULT 0,
+      interval_after INTEGER NOT NULL DEFAULT 0,
+      reviewed_day TEXT NOT NULL,
+      reviewed_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_review_logs_day ON review_logs(reviewed_day);
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notes (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      content TEXT NOT NULL DEFAULT '',
+      document_id TEXT,
+      document_title TEXT NOT NULL DEFAULT '',
+      source_url TEXT NOT NULL DEFAULT '',
+      tags_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notes_doc ON notes(document_id);
+    CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at);
+  `);
+
+  const docColumns = db.prepare('PRAGMA table_info(documents)').all() as Array<{ name: string }>;
+  if (!docColumns.some((col) => col.name === 'chapters_json')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN chapters_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+
+  const bmColumns = db.prepare('PRAGMA table_info(bookmarks)').all() as Array<{ name: string }>;
+  const bmColNames = new Set(bmColumns.map((c) => c.name));
+  const bmMigrations: Array<[string, string]> = [
+    ['srs_interval', 'INTEGER NOT NULL DEFAULT 0'],
+    ['srs_repetitions', 'INTEGER NOT NULL DEFAULT 0'],
+    ['srs_ease', 'REAL NOT NULL DEFAULT 2.5'],
+    ['srs_next_review_at', "TEXT NOT NULL DEFAULT ''"],
+    ['srs_last_reviewed_at', 'TEXT'],
+    ['srs_lapses', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [col, def] of bmMigrations) {
+    if (!bmColNames.has(col)) {
+      db.exec(`ALTER TABLE bookmarks ADD COLUMN ${col} ${def}`);
+    }
+  }
+  db.exec(`UPDATE bookmarks SET srs_next_review_at = created_at WHERE srs_next_review_at = ''`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_bookmarks_next_review ON bookmarks(srs_next_review_at)`);
+
+  seedInitialData(db);
+  return db;
+}
+
+/** 当数据库为全新空库时写入默认配置与内置英文精读示例文档。 */
+function seedInitialData(db: DatabaseSync) {
+  const settingsCount = db.prepare('SELECT COUNT(*) AS cnt FROM settings').get() as { cnt: number };
+  if (settingsCount.cnt === 0) {
+    saveSettings(db, DEFAULT_SETTINGS);
+  }
+
+  const docCount = db.prepare('SELECT COUNT(*) AS cnt FROM documents').get() as { cnt: number };
+  if (docCount.cnt === 0) {
+    const blocks = parsePlainTextToBlocks(SAMPLE_ARTICLE_TEXT);
+    insertDocument(db, {
+      id: 'sample-deep-reading',
+      title: SAMPLE_ARTICLE_TITLE,
+      sourceType: 'sample',
+      sourceRef: 'Built-in IELTS Practice Passage',
+      blocks,
+    });
+  }
+}
+
+/** 读取并合并全局应用设置，缺失字段以默认值补齐。 */
+export function getSettings(db: DatabaseSync): AppSettings {
+  const row = db
+    .prepare('SELECT value_json FROM settings WHERE key = ?')
+    .get('app_settings') as { value_json: string } | undefined;
+  if (!row) return { ...DEFAULT_SETTINGS };
+  try {
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(row.value_json) };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+/** 局部合并并持久化应用设置到 SQLite。 */
+export function saveSettings(db: DatabaseSync, partial: Partial<AppSettings>): AppSettings {
+  const current = getSettings(db);
+  const merged: AppSettings = { ...current, ...partial };
+  db.prepare(
+    `INSERT INTO settings (key, value_json) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
+  ).run('app_settings', JSON.stringify(merged));
+  return merged;
+}
+
+/** 新增一篇精读文档到书架数据库并返回完整详情。 */
+export function insertDocument(
+  db: DatabaseSync,
+  input: {
+    id?: string;
+    title: string;
+    sourceType: DocumentSourceType;
+    sourceRef?: string;
+    blocks: DocumentBlock[];
+    chapters?: DocumentChapter[];
+  }
+): DocumentDetail {
+  const id = input.id ?? crypto.randomUUID();
+  const now = new Date().toISOString();
+  const wordCount = countEnglishWords(input.blocks);
+  const sentenceCount = countSentences(input.blocks);
+  const sourceRef = input.sourceRef ?? '';
+  const chapters = input.chapters ?? [];
+
+  db.prepare(
+    `INSERT INTO documents (
+      id, title, source_type, source_ref, blocks_json, chapters_json, word_count, sentence_count,
+      progress_ratio, last_sentence_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
+  ).run(
+    id,
+    input.title,
+    input.sourceType,
+    sourceRef,
+    JSON.stringify(input.blocks),
+    JSON.stringify(chapters),
+    wordCount,
+    sentenceCount,
+    now,
+    now
+  );
+
+  return {
+    id,
+    title: input.title,
+    sourceType: input.sourceType,
+    sourceRef,
+    blocks: input.blocks,
+    chapters,
+    wordCount,
+    sentenceCount,
+    progressRatio: 0,
+    lastSentenceId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/** 按最近更新时间倒序列出书架上的文档摘要。 */
+export function listDocuments(db: DatabaseSync): DocumentSummary[] {
+  const rows = db
+    .prepare(
+      `SELECT id, title, source_type, source_ref, word_count, sentence_count,
+              progress_ratio, last_sentence_id, created_at, updated_at
+       FROM documents
+       ORDER BY updated_at DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    title: String(r.title),
+    sourceType: r.source_type as DocumentSourceType,
+    sourceRef: String(r.source_ref ?? ''),
+    wordCount: Number(r.word_count ?? 0),
+    sentenceCount: Number(r.sentence_count ?? 0),
+    progressRatio: Number(r.progress_ratio ?? 0),
+    lastSentenceId: r.last_sentence_id ? String(r.last_sentence_id) : null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  }));
+}
+
+/** 按 ID 查询单篇文档的完整段落与章节结构。 */
+export function getDocumentById(db: DatabaseSync, id: string): DocumentDetail | null {
+  const r = db
+    .prepare(
+      `SELECT id, title, source_type, source_ref, blocks_json, chapters_json, word_count, sentence_count,
+              progress_ratio, last_sentence_id, created_at, updated_at
+       FROM documents WHERE id = ?`
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  if (!r) return null;
+
+  let chapters: DocumentChapter[] = [];
+  try {
+    chapters = JSON.parse(String(r.chapters_json ?? '[]')) as DocumentChapter[];
+  } catch {
+    chapters = [];
+  }
+
+  return {
+    id: String(r.id),
+    title: String(r.title),
+    sourceType: r.source_type as DocumentSourceType,
+    sourceRef: String(r.source_ref ?? ''),
+    blocks: JSON.parse(String(r.blocks_json)) as DocumentBlock[],
+    chapters,
+    wordCount: Number(r.word_count ?? 0),
+    sentenceCount: Number(r.sentence_count ?? 0),
+    progressRatio: Number(r.progress_ratio ?? 0),
+    lastSentenceId: r.last_sentence_id ? String(r.last_sentence_id) : null,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+/** 更新文档阅读进度百分比与最后停留的句子 ID。 */
+export function updateDocumentProgress(
+  db: DatabaseSync,
+  id: string,
+  progressRatio: number,
+  lastSentenceId: string | null
+): boolean {
+  const now = new Date().toISOString();
+  const clamped = Math.max(0, Math.min(1, progressRatio));
+  const res = db
+    .prepare(
+      `UPDATE documents
+       SET progress_ratio = ?, last_sentence_id = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(clamped, lastSentenceId ?? null, now, id);
+  return res.changes > 0;
+}
+
+/** 删除指定文档及其关联的 AI 语法解析缓存。 */
+export function deleteDocument(db: DatabaseSync, id: string): boolean {
+  db.prepare('DELETE FROM analysis_cache WHERE document_id = ?').run(id);
+  const res = db.prepare('DELETE FROM documents WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+/** 更新文档标题、来源链接或正文块内容（正文变动时同步清理旧分析缓存）。 */
+export function updateDocument(
+  db: DatabaseSync,
+  id: string,
+  patch: {
+    title?: string;
+    sourceRef?: string;
+    blocks?: DocumentBlock[];
+  }
+): DocumentDetail | null {
+  const existing = getDocumentById(db, id);
+  if (!existing) return null;
+
+  const nextTitle = patch.title !== undefined ? patch.title.trim() : existing.title;
+  if (!nextTitle) {
+    throw new Error('文档标题不能为空。');
+  }
+  const nextSourceRef =
+    patch.sourceRef !== undefined ? patch.sourceRef.trim() : existing.sourceRef;
+  const now = new Date().toISOString();
+
+  if (patch.blocks) {
+    const wordCount = countEnglishWords(patch.blocks);
+    const sentenceCount = countSentences(patch.blocks);
+    db.prepare(
+      `UPDATE documents
+       SET title = ?, source_ref = ?, blocks_json = ?, chapters_json = '[]', word_count = ?, sentence_count = ?,
+           progress_ratio = 0, last_sentence_id = NULL, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      nextTitle,
+      nextSourceRef,
+      JSON.stringify(patch.blocks),
+      wordCount,
+      sentenceCount,
+      now,
+      id
+    );
+    db.prepare('DELETE FROM analysis_cache WHERE document_id = ?').run(id);
+  } else {
+    db.prepare(
+      `UPDATE documents
+       SET title = ?, source_ref = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(nextTitle, nextSourceRef, now, id);
+  }
+
+  if (nextTitle !== existing.title) {
+    db.prepare('UPDATE bookmarks SET document_title = ? WHERE document_id = ?').run(nextTitle, id);
+  }
+
+  return getDocumentById(db, id);
+}
+
+/** 列出所有已标为掌握的单词原型列表。 */
+export function listMasteredWords(db: DatabaseSync): MasteredWordItem[] {
+  const rows = db
+    .prepare('SELECT lemma, word_sample, created_at FROM mastered_words ORDER BY created_at DESC')
+    .all() as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    lemma: String(r.lemma),
+    wordSample: String(r.word_sample),
+    createdAt: String(r.created_at),
+  }));
+}
+
+/** 返回所有已掌握单词小写原型集合，供词汇提取时快速过滤。 */
+export function getMasteredSet(db: DatabaseSync): Set<string> {
+  const rows = db.prepare('SELECT lemma FROM mastered_words').all() as Array<{ lemma: string }>;
+  return new Set(rows.map((r) => r.lemma.toLowerCase()));
+}
+
+/** 添加或更新单词已掌握状态记录。 */
+export function addMasteredWord(db: DatabaseSync, lemma: string, wordSample: string) {
+  const normalized = lemma.trim().toLowerCase();
+  if (!normalized) return;
+  db.prepare(
+    `INSERT INTO mastered_words (lemma, word_sample, created_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(lemma) DO UPDATE SET word_sample = excluded.word_sample`
+  ).run(normalized, wordSample.trim() || normalized, new Date().toISOString());
+}
+
+/** 移除单词已掌握记录。 */
+export function removeMasteredWord(db: DatabaseSync, lemma: string): boolean {
+  const res = db
+    .prepare('DELETE FROM mastered_words WHERE lemma = ?')
+    .run(lemma.trim().toLowerCase());
+  return res.changes > 0;
+}
+
+/** 将 SQLite bookmarks 行数据映射为前端 BookmarkItem 对象。 */
+function mapBookmarkRow(r: Record<string, unknown>): BookmarkItem {
+  return {
+    id: String(r.id),
+    kind: r.kind as 'word' | 'grammar',
+    keyText: String(r.key_text),
+    lemma: r.lemma ? String(r.lemma) : null,
+    phonetic: r.phonetic ? String(r.phonetic) : null,
+    verbInfo: r.verb_info ? String(r.verb_info) : null,
+    title: String(r.title),
+    content: String(r.content),
+    sentenceText: String(r.sentence_text),
+    documentId: String(r.document_id),
+    documentTitle: String(r.document_title),
+    sentenceId: String(r.sentence_id),
+    note: String(r.note ?? ''),
+    createdAt: String(r.created_at),
+    srsInterval: Number(r.srs_interval ?? 0),
+    srsRepetitions: Number(r.srs_repetitions ?? 0),
+    srsEase: Number(r.srs_ease ?? 2.5),
+    srsNextReviewAt: String(r.srs_next_review_at || r.created_at),
+    srsLastReviewedAt: r.srs_last_reviewed_at ? String(r.srs_last_reviewed_at) : null,
+    srsLapses: Number(r.srs_lapses ?? 0),
+  };
+}
+
+/** 按类型、关键词和 SM-2 复习状态查询收藏条目列表。 */
+export function listBookmarks(
+  db: DatabaseSync,
+  filters?: { kind?: 'word' | 'grammar'; q?: string; status?: 'all' | 'due' | 'mastered' }
+): BookmarkItem[] {
+  const clauses: string[] = [];
+  const params: string[] = [];
+
+  if (filters?.kind) {
+    clauses.push('kind = ?');
+    params.push(filters.kind);
+  }
+  if (filters?.q?.trim()) {
+    const like = `%${filters.q.trim()}%`;
+    clauses.push(
+      '(key_text LIKE ? OR title LIKE ? OR content LIKE ? OR sentence_text LIKE ? OR note LIKE ?)'
+    );
+    params.push(like, like, like, like, like);
+  }
+  if (filters?.status === 'due') {
+    clauses.push('srs_next_review_at <= ?');
+    params.push(new Date().toISOString());
+  } else if (filters?.status === 'mastered') {
+    clauses.push('srs_interval >= 21');
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, kind, key_text, lemma, phonetic, verb_info, title, content,
+              sentence_text, document_id, document_title, sentence_id, note, created_at,
+              srs_interval, srs_repetitions, srs_ease, srs_next_review_at,
+              srs_last_reviewed_at, srs_lapses
+       FROM bookmarks ${where}
+       ORDER BY created_at DESC`
+    )
+    .all(...params) as Array<Record<string, unknown>>;
+
+  return rows.map(mapBookmarkRow);
+}
+
+/** 按 ID 查询单条收藏记录。 */
+export function getBookmarkById(db: DatabaseSync, id: string): BookmarkItem | null {
+  const row = db
+    .prepare(
+      `SELECT id, kind, key_text, lemma, phonetic, verb_info, title, content,
+              sentence_text, document_id, document_title, sentence_id, note, created_at,
+              srs_interval, srs_repetitions, srs_ease, srs_next_review_at,
+              srs_last_reviewed_at, srs_lapses
+       FROM bookmarks WHERE id = ?`
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  return row ? mapBookmarkRow(row) : null;
+}
+
+/** 新增或覆盖同句同词的收藏记录。 */
+export function addBookmark(
+  db: DatabaseSync,
+  input: BookmarkCreateInput
+): BookmarkItem {
+  const existing = db
+    .prepare(
+      `SELECT id FROM bookmarks
+       WHERE kind = ? AND key_text = ? AND document_id = ? AND sentence_id = ?`
+    )
+    .get(input.kind, input.keyText, input.documentId, input.sentenceId) as
+    | { id: string }
+    | undefined;
+
+  const id = existing?.id ?? crypto.randomUUID();
+  const now = new Date().toISOString();
+  const note = input.note ?? '';
+
+  if (existing) {
+    db.prepare(
+      `UPDATE bookmarks
+       SET title = ?, content = ?, phonetic = ?, verb_info = ?, lemma = ?
+       WHERE id = ?`
+    ).run(
+      input.title,
+      input.content,
+      input.phonetic ?? null,
+      input.verbInfo ?? null,
+      input.lemma ?? null,
+      id
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO bookmarks (
+        id, kind, key_text, lemma, phonetic, verb_info, title, content,
+        sentence_text, document_id, document_title, sentence_id, note, created_at,
+        srs_interval, srs_repetitions, srs_ease, srs_next_review_at, srs_last_reviewed_at, srs_lapses
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 2.5, ?, NULL, 0)`
+    ).run(
+      id,
+      input.kind,
+      input.keyText,
+      input.lemma ?? null,
+      input.phonetic ?? null,
+      input.verbInfo ?? null,
+      input.title,
+      input.content,
+      input.sentenceText,
+      input.documentId,
+      input.documentTitle,
+      input.sentenceId,
+      note,
+      now,
+      now
+    );
+  }
+
+  return getBookmarkById(db, id)!;
+}
+
+/** 更新收藏条目的备注文本。 */
+export function updateBookmarkNote(db: DatabaseSync, id: string, note: string): boolean {
+  const res = db.prepare('UPDATE bookmarks SET note = ? WHERE id = ?').run(note, id);
+  return res.changes > 0;
+}
+
+/** 删除指定 ID 的收藏记录。 */
+export function deleteBookmark(db: DatabaseSync, id: string): boolean {
+  const res = db.prepare('DELETE FROM bookmarks WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+/** 获取所有已收藏单词及其原型的小写集合。 */
+export function getBookmarkedWordSet(db: DatabaseSync): Set<string> {
+  const rows = db
+    .prepare(`SELECT key_text, lemma FROM bookmarks WHERE kind = 'word'`)
+    .all() as Array<{ key_text: string; lemma: string | null }>;
+  const set = new Set<string>();
+  for (const r of rows) {
+    set.add(r.key_text.toLowerCase());
+    if (r.lemma) set.add(r.lemma.toLowerCase());
+  }
+  return set;
+}
+
+/** 统计本地词典总词条数、考级标签词条数及词库来源类型。 */
+export function getDictStats(db: DatabaseSync): DictStats {
+  const total = db.prepare('SELECT COUNT(*) AS cnt FROM dictionary').get() as { cnt: number };
+  const tagged = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM dictionary WHERE tag != ''`)
+    .get() as { cnt: number };
+  let source: DictStats['source'] = 'empty';
+  if (total.cnt > 5000) source = 'ecdict';
+  else if (total.cnt > 0) source = 'seed';
+  return {
+    totalCount: total.cnt,
+    taggedCount: tagged.cnt,
+    source,
+  };
+}
+
+/** 清理并大小写去重笔记标签列表。 */
+function normalizeNoteTags(tags?: string[]): string[] {
+  if (!Array.isArray(tags)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/** 将 SQLite notes 行记录映射为前端 NoteItem 对象。 */
+function mapNoteRow(r: Record<string, unknown>): NoteItem {
+  let tags: string[] = [];
+  try {
+    const parsed = JSON.parse(String(r.tags_json || '[]'));
+    if (Array.isArray(parsed)) {
+      tags = normalizeNoteTags(parsed.map(String));
+    }
+  } catch {
+    tags = [];
+  }
+  return {
+    id: String(r.id),
+    title: String(r.title),
+    content: String(r.content ?? ''),
+    documentId: r.document_id ? String(r.document_id) : null,
+    documentTitle: String(r.document_title ?? ''),
+    sourceUrl: String(r.source_url ?? ''),
+    tags,
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+/** 按关键词、范围、文档 ID 和标签检索笔记列表并按更新时间倒序返回。 */
+export function listNotes(
+  db: DatabaseSync,
+  params?: {
+    q?: string;
+    documentId?: string;
+    scope?: 'all' | 'doc' | 'standalone';
+    tag?: string;
+  }
+): NoteItem[] {
+  const conds: string[] = [];
+  const args: Array<string> = [];
+
+  if (params?.scope === 'doc') {
+    conds.push(`(document_id IS NOT NULL AND document_id != '')`);
+  } else if (params?.scope === 'standalone') {
+    conds.push(`(document_id IS NULL OR document_id = '')`);
+  }
+
+  if (params?.documentId) {
+    conds.push('document_id = ?');
+    args.push(params.documentId);
+  }
+
+  if (params?.q?.trim()) {
+    const like = `%${params.q.trim().toLowerCase()}%`;
+    conds.push(
+      '(LOWER(title) LIKE ? OR LOWER(content) LIKE ? OR LOWER(document_title) LIKE ? OR LOWER(tags_json) LIKE ?)'
+    );
+    args.push(like, like, like, like);
+  }
+
+  const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+  const rows = db
+    .prepare(`SELECT * FROM notes ${where} ORDER BY updated_at DESC`)
+    .all(...args) as Array<Record<string, unknown>>;
+
+  let items = rows.map(mapNoteRow);
+  if (params?.tag?.trim()) {
+    const targetTag = params.tag.trim().toLowerCase();
+    items = items.filter((item) => item.tags.some((t) => t.toLowerCase() === targetTag));
+  }
+  return items;
+}
+
+/** 按笔记 ID 查询单篇笔记。 */
+export function getNoteById(db: DatabaseSync, id: string): NoteItem | null {
+  const row = db.prepare('SELECT * FROM notes WHERE id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapNoteRow(row) : null;
+}
+
+/** 查找文档或原网页对应的专属笔记（网页存入书架时自动将 web:<url> 笔记升级绑定到新文档 ID）。 */
+export function findDocumentNote(
+  db: DatabaseSync,
+  documentId: string,
+  sourceUrl?: string
+): NoteItem | null {
+  const exact = db
+    .prepare('SELECT * FROM notes WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1')
+    .get(documentId) as Record<string, unknown> | undefined;
+  if (exact) return mapNoteRow(exact);
+
+  const cleanUrl = sourceUrl?.trim();
+  if (!cleanUrl) return null;
+
+  if (!documentId.startsWith('web:')) {
+    const webRow = db
+      .prepare('SELECT * FROM notes WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1')
+      .get(`web:${cleanUrl}`) as Record<string, unknown> | undefined;
+    if (webRow) {
+      const id = String(webRow.id);
+      db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
+      return getNoteById(db, id);
+    }
+  } else {
+    const matchedByUrl = db
+      .prepare(
+        `SELECT * FROM notes WHERE source_url = ? AND document_id IS NOT NULL ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(cleanUrl) as Record<string, unknown> | undefined;
+    if (matchedByUrl) return mapNoteRow(matchedByUrl);
+  }
+
+  return null;
+}
+
+/** 新建一篇文档关联笔记或自由笔记。 */
+export function createNote(db: DatabaseSync, input: NoteCreateInput): NoteItem {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const documentTitle = input.documentTitle?.trim() ?? '';
+  const defaultTitle = documentTitle ? `${documentTitle} - 阅读笔记` : '未命名笔记';
+  const title = input.title?.trim() || defaultTitle;
+  const content = input.content ?? '';
+  const documentId = input.documentId?.trim() ? input.documentId.trim() : null;
+  const sourceUrl = input.sourceUrl?.trim() ?? '';
+  const tags = normalizeNoteTags(input.tags);
+
+  db.prepare(
+    `INSERT INTO notes (
+      id, title, content, document_id, document_title, source_url, tags_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    id,
+    title,
+    content,
+    documentId,
+    documentTitle,
+    sourceUrl,
+    JSON.stringify(tags),
+    now,
+    now
+  );
+
+  return getNoteById(db, id)!;
+}
+
+/** 更新笔记标题、正文、来源信息或标签并刷新更新时间。 */
+export function updateNote(db: DatabaseSync, id: string, input: NoteUpdateInput): NoteItem | null {
+  const existing = getNoteById(db, id);
+  if (!existing) return null;
+
+  const title =
+    input.title !== undefined ? input.title.trim() || '未命名笔记' : existing.title;
+  const content = input.content !== undefined ? input.content : existing.content;
+  const documentTitle =
+    input.documentTitle !== undefined ? input.documentTitle.trim() : existing.documentTitle;
+  const sourceUrl =
+    input.sourceUrl !== undefined ? input.sourceUrl.trim() : existing.sourceUrl;
+  const tags = input.tags !== undefined ? normalizeNoteTags(input.tags) : existing.tags;
+  const updatedAt = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE notes
+     SET title = ?, content = ?, document_title = ?, source_url = ?, tags_json = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(title, content, documentTitle, sourceUrl, JSON.stringify(tags), updatedAt, id);
+
+  return getNoteById(db, id);
+}
+
+/** 按 ID 删除笔记记录。 */
+export function deleteNote(db: DatabaseSync, id: string): boolean {
+  const res = db.prepare('DELETE FROM notes WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+let sharedDb: DatabaseSync | null = null;
+
+/** 在目标数据库尚不存在时，无损迁移旧版 docsyntax.db 或 readcraft.db（含 WAL/SHM 附属文件）。 */
+export function migrateLegacyDatabaseIfNeeded(
+  defaultPath: string,
+  dataDir = path.dirname(defaultPath)
+): string {
+  if (fs.existsSync(defaultPath)) {
+    return defaultPath;
+  }
+  const legacyCandidates = [
+    path.join(dataDir, 'docsyntax.db'),
+    path.join(dataDir, 'readcraft.db'),
+  ];
+  for (const legacyPath of legacyCandidates) {
+    if (fs.existsSync(legacyPath)) {
+      fs.mkdirSync(path.dirname(defaultPath), { recursive: true });
+      fs.renameSync(legacyPath, defaultPath);
+      for (const suffix of ['-wal', '-shm']) {
+        if (fs.existsSync(legacyPath + suffix)) {
+          fs.renameSync(legacyPath + suffix, defaultPath + suffix);
+        }
+      }
+      break;
+    }
+  }
+  return defaultPath;
+}
+
+/** 获取进程级共享 SQLite 数据库实例（首次启动自动将旧版数据库无损迁移为 syntaxdesk.db）。 */
+export function getDb(): DatabaseSync {
+  if (!sharedDb) {
+    const customDbPath =
+      process.env.SYNTAXDESK_DB_PATH || process.env.DOCSYNTAX_DB_PATH;
+    if (customDbPath && customDbPath.trim()) {
+      sharedDb = createDatabase(customDbPath.trim());
+    } else {
+      const defaultPath = getDefaultDbPath();
+      migrateLegacyDatabaseIfNeeded(defaultPath, getDataDir());
+      sharedDb = createDatabase(defaultPath);
+    }
+  }
+  return sharedDb;
+}

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "SyntaxDesk 一键精读助手",
+  "version": "0.1.0",
+  "description": "将当前浏览器中已打开（含已登录或通过验证）的技术文档、学术论文或选中文本一键发送到本地 SyntaxDesk 精读工作台。",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": [
+    "http://localhost:3001/*",
+    "http://127.0.0.1:3001/*"
+  ],
+  "action": {
+    "default_title": "发送到 SyntaxDesk 精读",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,1000 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  BookmarkPlus,
+  BookOpen,
+  Check,
+  Globe,
+  Info,
+  Loader2,
+  NotebookPen,
+  Play,
+  RotateCw,
+  Sparkles,
+  Square,
+  X,
+} from 'lucide-react';
+import type {
+  AnalysisMode,
+  AppSettings,
+  DocumentDetail,
+  SentenceGrammar,
+  SentenceItem,
+  VocabFilterLevel,
+  VocabItem,
+} from '../../shared/types.js';
+import { detectAntiBotChallengeText } from '../../shared/antiBot.js';
+import { formatShortcutDisplay } from '../../shared/shortcuts.js';
+import { api } from '../api.js';
+import { useQuickTranslation } from '../hooks/useQuickTranslation.js';
+import { useSpeech } from '../hooks/useSpeech.js';
+import { formatGrammarNoteSnippet, formatQuoteSnippet } from '../utils/markdown.js';
+import type { ElectronWebviewElement } from '../vite-env.d.ts';
+import { GrammarPanel } from './GrammarPanel.js';
+import { NoteDrawer, type NoteDrawerHandle } from './NoteDrawer.js';
+import { VocabPanel } from './VocabPanel.js';
+
+interface WebBrowserReaderProps {
+  initialUrl: string;
+  linkedDoc: DocumentDetail | null;
+  settings: AppSettings;
+  onBackToLibrary: () => void;
+  onOpenSettings: () => void;
+  onUpdateSettings: (partial: Partial<AppSettings>) => Promise<void>;
+  onSwitchToPureReader?: (doc: DocumentDetail) => void;
+  onDocumentSaved?: (doc: DocumentDetail) => Promise<void> | void;
+  onOpenNotesLibrary?: (noteId?: string) => void;
+}
+
+interface WebviewPageContentPayload {
+  url: string;
+  title: string;
+  paragraphs: string[];
+}
+
+interface WebviewSelectionPayload {
+  text: string;
+  contextText: string;
+  url: string;
+  title: string;
+}
+
+const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
+
+/** 将从 webview 抽取的纯文本段落切分为带唯一 ID 的英文句子数组。 */
+function splitParagraphsToSentences(paragraphs: string[]): SentenceItem[] {
+  const result: SentenceItem[] = [];
+  paragraphs.forEach((p, pIdx) => {
+    const cleaned = p.replace(/\s+/g, ' ').trim();
+    if (!cleaned) return;
+    const blockId = `wp-${pIdx + 1}`;
+    let sIdx = 0;
+    for (const seg of sentenceSegmenter.segment(cleaned)) {
+      const s = seg.segment.trim();
+      if (!s || !/[a-zA-Z]/.test(s)) continue;
+      sIdx += 1;
+      result.push({
+        id: `${blockId}-s${sIdx}`,
+        blockId,
+        text: s,
+      });
+    }
+  });
+  return result;
+}
+
+/** 补全用户输入网址的默认 https:// 协议前缀。 */
+function normalizeUserUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+/** 桌面端原网页伴读工作台：内嵌真实 Electron webview 浏览器并联动左右两栏与底部笔记抽屉。 */
+export function WebBrowserReader({
+  initialUrl,
+  linkedDoc: initialLinkedDoc,
+  settings,
+  onBackToLibrary,
+  onOpenSettings,
+  onUpdateSettings,
+  onSwitchToPureReader,
+  onDocumentSaved,
+  onOpenNotesLibrary,
+}: WebBrowserReaderProps) {
+  const webviewRef = useRef<ElectronWebviewElement | null>(null);
+  const [linkedDoc, setLinkedDoc] = useState<DocumentDetail | null>(initialLinkedDoc);
+  const [currentUrl, setCurrentUrl] = useState(initialUrl);
+  const [addressInput, setAddressInput] = useState(initialUrl);
+  const [pageTitle, setPageTitle] = useState(initialLinkedDoc?.title || initialUrl);
+  const [isLoadingPage, setIsLoadingPage] = useState(true);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [canGoForward, setCanGoForward] = useState(false);
+
+  const [paragraphs, setParagraphs] = useState<string[]>([]);
+  const [webSelection, setWebSelection] = useState<WebviewSelectionPayload | null>(null);
+  const [highlightedWord, setHighlightedWord] = useState<string | null>(null);
+
+  const [filterLevel, setFilterLevel] = useState<VocabFilterLevel>(settings.defaultVocabFilter);
+  const [includeMastered, setIncludeMastered] = useState(false);
+  const [words, setWords] = useState<VocabItem[]>([]);
+  const [vocabLoading, setVocabLoading] = useState(false);
+
+  const [pageGrammarMap, setPageGrammarMap] = useState<Map<string, SentenceGrammar>>(new Map());
+  const [selectionGrammar, setSelectionGrammar] = useState<SentenceGrammar[]>([]);
+  const [grammarLoading, setGrammarLoading] = useState(false);
+  const [grammarError, setGrammarError] = useState<string | null>(null);
+  const [bookmarkedGrammarKeys, setBookmarkedGrammarKeys] = useState<Set<string>>(new Set());
+
+  const [showModeMenu, setShowModeMenu] = useState(false);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
+
+  const [leftWidth, setLeftWidth] = useState(310);
+  const [rightWidth, setRightWidth] = useState(375);
+  const [isDraggingSplitter, setIsDraggingSplitter] = useState(false);
+  const [isDraggingNoteDrawer, setIsDraggingNoteDrawer] = useState(false);
+  const draggingSide = useRef<'left' | 'right' | null>(null);
+  const syncedPlaceholderRef = useRef<string | null>(null);
+  const noteDrawerRef = useRef<NoteDrawerHandle | null>(null);
+  const [noteDrawerState, setNoteDrawerState] = useState({ visible: false, charCount: 0 });
+  const toggleShortcutRef = useRef(settings.shortcutToggleNotes);
+  const noteShortcutLabel = formatShortcutDisplay(settings.shortcutToggleNotes);
+
+  const syncShortcutsToWebview = useCallback(() => {
+    try {
+      webviewRef.current?.send('rc:set-shortcuts', {
+        toggleNotes: toggleShortcutRef.current,
+      });
+    } catch {
+      // webview may not be ready yet
+    }
+  }, []);
+
+  useEffect(() => {
+    toggleShortcutRef.current = settings.shortcutToggleNotes;
+    syncShortcutsToWebview();
+  }, [settings.shortcutToggleNotes, syncShortcutsToWebview]);
+
+  const speech = useSpeech({ settings });
+  const quickTranslation = useQuickTranslation(webSelection?.text || null);
+
+  useEffect(() => {
+    setLinkedDoc(initialLinkedDoc);
+  }, [initialLinkedDoc]);
+
+  useEffect(() => {
+    setFilterLevel(settings.defaultVocabFilter);
+  }, [settings.defaultVocabFilter]);
+
+  useEffect(() => {
+    const wv = webviewRef.current;
+    if (!wv || !initialUrl) return;
+    setCurrentUrl(initialUrl);
+    setAddressInput(initialUrl);
+    if (wv.src !== initialUrl) {
+      wv.src = initialUrl;
+    }
+  }, [initialUrl]);
+
+  useEffect(() => {
+    api
+      .listBookmarks({ kind: 'grammar' })
+      .then(({ bookmarks }) => {
+        setBookmarkedGrammarKeys(new Set(bookmarks.map((b) => b.keyText)));
+      })
+      .catch(() => {});
+  }, []);
+
+  const pageSentences = useMemo(() => splitParagraphsToSentences(paragraphs), [paragraphs]);
+
+  const selectionSentences = useMemo<SentenceItem[]>(() => {
+    if (!webSelection) return [];
+    const list = splitParagraphsToSentences([webSelection.text]);
+    if (list.length > 0) {
+      return list.map((s, idx) => ({
+        ...s,
+        id: `sel-${idx + 1}`,
+      }));
+    }
+    return [{ id: 'sel-1', blockId: 'sel', text: webSelection.text }];
+  }, [webSelection]);
+
+  const targetSentences = useMemo<SentenceItem[]>(() => {
+    if (webSelection) return selectionSentences;
+    if (settings.analysisMode === 'selection_only') return [];
+    return pageSentences;
+  }, [webSelection, selectionSentences, settings.analysisMode, pageSentences]);
+
+  const refreshVocab = useCallback(async () => {
+    if (targetSentences.length === 0) {
+      setWords([]);
+      return;
+    }
+    setVocabLoading(true);
+    try {
+      const res = await api.analyzeLocalVocab(targetSentences, filterLevel, includeMastered);
+      setWords(res.words);
+    } finally {
+      setVocabLoading(false);
+    }
+  }, [targetSentences, filterLevel, includeMastered]);
+
+  useEffect(() => {
+    refreshVocab();
+  }, [refreshVocab]);
+
+  // Attach Electron webview lifecycle & IPC listeners
+  useEffect(() => {
+    const wv = webviewRef.current;
+    if (!wv) return;
+
+    /** 同步浏览器前进/后退按钮可用状态、当前 URL 与网页标题。 */
+    const syncNavState = () => {
+      try {
+        setCanGoBack(wv.canGoBack());
+        setCanGoForward(wv.canGoForward());
+        const u = wv.getURL();
+        if (u) {
+          setCurrentUrl(u);
+          setAddressInput(u);
+        }
+        const t = wv.getTitle();
+        if (t) setPageTitle(t);
+      } catch {
+        // webview not yet ready
+      }
+    };
+
+    /** 标记当前原网页开始加载。 */
+    const onStartLoading = () => {
+      setIsLoadingPage(true);
+      setSnapshotNotice(null);
+    };
+
+    /** DOM 就绪时向嵌入网页下发当前快捷键配置。 */
+    const onDomReady = () => {
+      syncShortcutsToWebview();
+    };
+
+    /** 页面加载完毕后更新导航状态、下发快捷键并请求重新提取正文。 */
+    const onStopLoading = () => {
+      setIsLoadingPage(false);
+      syncNavState();
+      syncShortcutsToWebview();
+      try {
+        wv.send('rc:request-content');
+      } catch {
+        // ignore if not ready
+      }
+    };
+
+    /** 网页发生跳转或站内翻页时清理上一页的划选与语法解析状态。 */
+    const onNavigate = (e: Event & { url?: string }) => {
+      if (e.url) {
+        setCurrentUrl(e.url);
+        setAddressInput(e.url);
+      }
+      setWebSelection(null);
+      setHighlightedWord(null);
+      setPageGrammarMap(new Map());
+      setSelectionGrammar([]);
+      setGrammarError(null);
+      try {
+        wv.stopFindInPage('clearSelection');
+      } catch {
+        // ignore
+      }
+      syncNavState();
+    };
+
+    /** 监听网页标题更新事件以刷新伴读标题。 */
+    const onTitleUpdated = (e: Event & { title?: string }) => {
+      if (e.title) setPageTitle(e.title);
+    };
+
+    /** 接收 webview 预加载脚本发回的正文同步、划词与快捷键切换指令。 */
+    const onIpcMessage = async (
+      e: Event & { channel?: string; args?: unknown[] }
+    ) => {
+      if (e.channel === 'rc:page-content') {
+        const payload = (e.args?.[0] ?? null) as WebviewPageContentPayload | null;
+        if (!payload) return;
+        if (payload.url) {
+          setCurrentUrl(payload.url);
+          setAddressInput(payload.url);
+        }
+        const nextParagraphs = Array.isArray(payload.paragraphs) ? payload.paragraphs : [];
+        if (payload.title) setPageTitle(payload.title);
+        setParagraphs(nextParagraphs);
+
+        const joinedParagraphs = nextParagraphs.join('\n\n');
+        const pageChallengeReason = detectAntiBotChallengeText(joinedParagraphs);
+        const englishWordMatches = joinedParagraphs.match(/[A-Za-z]{2,}/g) ?? [];
+        const linkedText = linkedDoc ? linkedDoc.blocks.map((b) => b.text).join('\n') : '';
+        const linkedNeedsHydrate = Boolean(
+          linkedDoc && (linkedDoc.blocks.length === 0 || detectAntiBotChallengeText(linkedText))
+        );
+
+        // 仅当原网页已加载出真实英文正文（非 Anubis/Cloudflare 过渡页）时，才回填或自愈更新书架占位快照
+        if (
+          linkedDoc &&
+          linkedNeedsHydrate &&
+          syncedPlaceholderRef.current !== linkedDoc.id &&
+          !pageChallengeReason &&
+          nextParagraphs.length >= 2 &&
+          englishWordMatches.length >= 15
+        ) {
+          syncedPlaceholderRef.current = linkedDoc.id;
+          try {
+            const { document: updated } = await api.updateDocument(linkedDoc.id, {
+              title: linkedDoc.title || payload.title || payload.url,
+              sourceRef: payload.url || linkedDoc.sourceRef,
+              content: joinedParagraphs,
+              format: 'text',
+            });
+            setLinkedDoc(updated);
+            await onDocumentSaved?.(updated);
+          } catch {
+            // ignore silent snapshot error
+          }
+        }
+      } else if (e.channel === 'rc:selection') {
+        const payload = (e.args?.[0] ?? null) as WebviewSelectionPayload | null;
+        if (!payload || !payload.text) return;
+        setWebSelection(payload);
+        setSelectionGrammar([]);
+        setGrammarError(null);
+      } else if (e.channel === 'rc:toggle-notes') {
+        noteDrawerRef.current?.toggle();
+      }
+    };
+
+    wv.addEventListener('dom-ready', onDomReady);
+    wv.addEventListener('did-start-loading', onStartLoading);
+    wv.addEventListener('did-stop-loading', onStopLoading);
+    wv.addEventListener('did-navigate', onNavigate);
+    wv.addEventListener('did-navigate-in-page', onNavigate);
+    wv.addEventListener('page-title-updated', onTitleUpdated);
+    wv.addEventListener('ipc-message', onIpcMessage);
+
+    return () => {
+      wv.removeEventListener('dom-ready', onDomReady);
+      wv.removeEventListener('did-start-loading', onStartLoading);
+      wv.removeEventListener('did-stop-loading', onStopLoading);
+      wv.removeEventListener('did-navigate', onNavigate);
+      wv.removeEventListener('did-navigate-in-page', onNavigate);
+      wv.removeEventListener('page-title-updated', onTitleUpdated);
+      wv.removeEventListener('ipc-message', onIpcMessage);
+    };
+  }, [linkedDoc, onDocumentSaved]);
+
+  // 监听左右分栏分隔条拖拽事件
+  useEffect(() => {
+    /** 拖拽移动时实时更新左栏或右栏面板宽度。 */
+    const onMove = (e: MouseEvent) => {
+      if (!draggingSide.current) return;
+      if (draggingSide.current === 'left') {
+        setLeftWidth(Math.max(240, Math.min(500, e.clientX)));
+      } else {
+        setRightWidth(Math.max(270, Math.min(520, window.innerWidth - e.clientX)));
+      }
+    };
+    /** 鼠标抬起时结束左右分栏宽度拖拽并隐藏透明防吞遮罩。 */
+    const onUp = () => {
+      draggingSide.current = null;
+      setIsDraggingSplitter(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
+
+  /** 提交顶部地址栏输入的网址并控制 webview 跳转。 */
+  const handleNavigateSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const target = normalizeUserUrl(addressInput);
+    if (!target || !webviewRef.current) return;
+    setCurrentUrl(target);
+    setAddressInput(target);
+    webviewRef.current.loadURL(target).catch(() => {});
+  };
+
+  /** 点击左侧词汇时在原网页内联动高亮搜索该词。 */
+  const handleSelectWord = (word: VocabItem) => {
+    const wv = webviewRef.current;
+    if (highlightedWord?.toLowerCase() === word.word.toLowerCase()) {
+      setHighlightedWord(null);
+      try {
+        wv?.stopFindInPage('clearSelection');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    setHighlightedWord(word.word);
+    try {
+      wv?.findInPage(word.word, { matchCase: false });
+    } catch {
+      // ignore
+    }
+  };
+
+  // Top-bar button: progressive page batch analysis (5 sentences per click)
+  const runPageBatchAnalysis = useCallback(
+    async (forceRefresh = false) => {
+      setWebSelection(null);
+      setSelectionGrammar([]);
+
+      const unanalyzed = pageSentences.filter((s) => !pageGrammarMap.has(s.id));
+      const sents = forceRefresh
+        ? (() => {
+            const already = pageSentences.filter((s) => pageGrammarMap.has(s.id));
+            return already.length > 0 ? already.slice(-5) : pageSentences.slice(0, 5);
+          })()
+        : unanalyzed.slice(0, 5);
+
+      if (sents.length === 0) {
+        if (pageSentences.length === 0) {
+          setGrammarError('当前页面尚未提取到英文句子，请等待网页加载完成。');
+        } else {
+          setGrammarError('当前页面全部句子已完成精析，点击右栏 ↻ 按钮可重新解析。');
+        }
+        return;
+      }
+
+      setGrammarLoading(true);
+      setGrammarError(null);
+      try {
+        const res = await api.analyzeDeep({
+          documentId: linkedDoc?.id || `web:${currentUrl}`,
+          scope: `web-batch:${currentUrl}:${sents.map((s) => s.id).join(',')}`,
+          sentences: sents,
+          filterLevel,
+          forceRefresh,
+        });
+        setPageGrammarMap((prev) => {
+          const next = new Map(prev);
+          for (const sg of res.sentences) {
+            next.set(sg.sentenceId, sg);
+          }
+          return next;
+        });
+        setWords(res.words);
+      } catch (err) {
+        setGrammarError(err instanceof Error ? err.message : 'AI 分析失败');
+      } finally {
+        setGrammarLoading(false);
+      }
+    },
+    [pageSentences, pageGrammarMap, linkedDoc, currentUrl, filterLevel]
+  );
+
+  // Right-panel button: focused on current selection only (never conflicts with page 5-sentence batch)
+  const runSelectionAnalysis = useCallback(
+    async (forceRefresh = false) => {
+      if (!webSelection || selectionSentences.length === 0) {
+        if (forceRefresh && pageGrammarMap.size > 0) {
+          await runPageBatchAnalysis(true);
+          return;
+        }
+        setGrammarError(
+          '请先在原网页中划选英文内容再点击「AI 语法精析」；如需按批精析整页，请点击顶部「AI 精析前5句」。'
+        );
+        return;
+      }
+
+      const sents = selectionSentences.slice(0, 6);
+      setGrammarLoading(true);
+      setGrammarError(null);
+      try {
+        const res = await api.analyzeDeep({
+          documentId: linkedDoc?.id || `web:${currentUrl}`,
+          scope: `web-sel:${currentUrl}`,
+          sentences: sents,
+          filterLevel,
+          forceRefresh,
+        });
+        setSelectionGrammar(res.sentences);
+        setWords(res.words);
+      } catch (err) {
+        setGrammarError(err instanceof Error ? err.message : 'AI 分析失败');
+      } finally {
+        setGrammarLoading(false);
+      }
+    },
+    [
+      webSelection,
+      selectionSentences,
+      pageGrammarMap.size,
+      runPageBatchAnalysis,
+      linkedDoc,
+      currentUrl,
+      filterLevel,
+    ]
+  );
+
+  const analyzedPageCount = useMemo(
+    () => pageSentences.filter((s) => pageGrammarMap.has(s.id)).length,
+    [pageSentences, pageGrammarMap]
+  );
+
+  const displayedGrammar = useMemo<SentenceGrammar[]>(() => {
+    if (webSelection) {
+      return selectionGrammar;
+    }
+    const ordered: SentenceGrammar[] = [];
+    for (const s of pageSentences) {
+      const hit = pageGrammarMap.get(s.id);
+      if (hit) ordered.push(hit);
+    }
+    return ordered.length > 0 ? ordered : Array.from(pageGrammarMap.values());
+  }, [webSelection, selectionGrammar, pageSentences, pageGrammarMap]);
+
+  const topBatchLabel = useMemo(() => {
+    if (pageSentences.length === 0 || analyzedPageCount === 0) return 'AI 精析前5句';
+    if (analyzedPageCount < pageSentences.length) {
+      return `AI 精析下5句 (${analyzedPageCount}/${pageSentences.length})`;
+    }
+    return `本页已析 (${analyzedPageCount}/${pageSentences.length})`;
+  }, [pageSentences.length, analyzedPageCount]);
+
+  const activeDocKey = linkedDoc?.id || `web:${currentUrl}`;
+
+  /** 收藏当前原网页左栏生词到复习中心。 */
+  const handleBookmarkWord = async (word: VocabItem) => {
+    await api.addBookmark({
+      kind: 'word',
+      keyText: word.word.toLowerCase(),
+      lemma: word.lemma,
+      phonetic: word.phonetic,
+      verbInfo: word.isVerb && word.verbTense ? word.verbTense : null,
+      title: `${word.word}${word.word.toLowerCase() !== word.lemma ? ` (${word.lemma})` : ''}`,
+      content: [word.contextMeaning ? `语境：${word.contextMeaning}` : '', word.translation]
+        .filter(Boolean)
+        .join('\n'),
+      sentenceText: word.exampleSentence,
+      documentId: activeDocKey,
+      documentTitle: pageTitle || currentUrl,
+      sentenceId: word.exampleSentenceId,
+    });
+    setWords((prev) =>
+      prev.map((w) =>
+        w.lemma === word.lemma && w.word === word.word ? { ...w, isBookmarked: true } : w
+      )
+    );
+  };
+
+  /** 将当前生词标为已掌握。 */
+  const handleMarkMastered = async (word: VocabItem) => {
+    await api.addMastered(word.lemma, word.word);
+    if (includeMastered) {
+      setWords((prev) =>
+        prev.map((w) => (w.lemma === word.lemma ? { ...w, isMastered: true } : w))
+      );
+    } else {
+      setWords((prev) => prev.filter((w) => w.lemma !== word.lemma));
+    }
+  };
+
+  /** 收藏当前网页中 AI 提取的句式结构、语法点或固定搭配。 */
+  const handleBookmarkGrammar = async (item: {
+    keyText: string;
+    title: string;
+    content: string;
+    sentenceText: string;
+    sentenceId: string;
+  }) => {
+    await api.addBookmark({
+      kind: 'grammar',
+      keyText: item.keyText,
+      title: item.title,
+      content: item.content,
+      sentenceText: item.sentenceText,
+      documentId: activeDocKey,
+      documentTitle: pageTitle || currentUrl,
+      sentenceId: item.sentenceId,
+    });
+    setBookmarkedGrammarKeys((prev) => new Set(prev).add(item.keyText));
+  };
+
+  /** 将当前原网页抽取的正文快照存入或同步更新到书架文档。 */
+  const handleSaveSnapshotToShelf = async () => {
+    if (paragraphs.length === 0) {
+      setSnapshotNotice('当前页尚未提取到正文');
+      return;
+    }
+    const content = paragraphs.join('\n\n');
+    const challengeReason = detectAntiBotChallengeText(content);
+    if (challengeReason) {
+      setSnapshotNotice(`当前页面仍在人机验证中（${challengeReason}），请等正文加载后再存入`);
+      return;
+    }
+    setSavingSnapshot(true);
+    setSnapshotNotice(null);
+    try {
+      if (linkedDoc && linkedDoc.sourceRef === currentUrl) {
+        const { document: updated } = await api.updateDocument(linkedDoc.id, {
+          title: pageTitle || linkedDoc.title,
+          sourceRef: currentUrl,
+          content,
+          format: 'text',
+        });
+        setLinkedDoc(updated);
+        await onDocumentSaved?.(updated);
+        setSnapshotNotice('已同步更新书架快照');
+      } else {
+        const { document: created } = await api.importText(
+          content,
+          'text',
+          pageTitle || currentUrl
+        );
+        const { document: updated } = await api.updateDocument(created.id, {
+          sourceRef: currentUrl,
+        });
+        setLinkedDoc(updated);
+        await onDocumentSaved?.(updated);
+        setSnapshotNotice('已存入书架');
+      }
+    } catch (err) {
+      setSnapshotNotice(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSavingSnapshot(false);
+    }
+  };
+
+  const selectionLabel = webSelection
+    ? `划选「${webSelection.text.length > 22 ? `${webSelection.text.slice(0, 22)}...` : webSelection.text}」`
+    : null;
+
+  const noteDocumentId =
+    linkedDoc && linkedDoc.sourceRef === currentUrl ? linkedDoc.id : `web:${currentUrl}`;
+  const noteDocumentTitle = pageTitle || currentUrl;
+
+  /** 将原网页选区英文与免 AI 即时译文摘录到底部本文笔记。 */
+  const handleQuoteQuickTranslation = (sourceText: string, translatedText: string) => {
+    noteDrawerRef.current?.appendSnippet(
+      formatQuoteSnippet({
+        text: sourceText,
+        translation: translatedText,
+        documentTitle: noteDocumentTitle,
+        sourceUrl: currentUrl,
+      }),
+      '已摘录到本文笔记'
+    );
+  };
+
+  /** 将原网页句子的 AI 语法拆解转存到底部本文笔记。 */
+  const handleSaveGrammarToNote = (sg: SentenceGrammar) => {
+    noteDrawerRef.current?.appendSnippet(
+      formatGrammarNoteSnippet(sg, {
+        documentTitle: noteDocumentTitle,
+        sourceUrl: currentUrl,
+      }),
+      '已转存 AI 语法解析到笔记'
+    );
+  };
+
+  const targetDescription = webSelection
+    ? `选中内容：划选文本（${selectionSentences.length} 句），点击下方「AI 语法精析」解析所选`
+    : analyzedPageCount > 0
+      ? `整页精析：已完成 ${analyzedPageCount}/${pageSentences.length} 句（顶部按钮可继续下5句）`
+      : `当前页面：${pageTitle || '原网页'}（划选英文可精析选中，或点顶部「AI 精析前5句」）`;
+
+  return (
+    <div className="flex h-[calc(100vh-52px)] flex-col overflow-hidden">
+      {/* Browser Address & Controls Bar */}
+      <div className="relative z-20 flex flex-wrap items-center justify-between gap-2 border-b border-stone-200 bg-white px-3 py-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onBackToLibrary}
+            className="flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            书架
+          </button>
+          <button
+            type="button"
+            disabled={!canGoBack}
+            onClick={() => webviewRef.current?.goBack()}
+            title="后退"
+            className="rounded-lg border border-stone-200 p-1.5 text-stone-700 hover:bg-stone-100 disabled:opacity-35"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!canGoForward}
+            onClick={() => webviewRef.current?.goForward()}
+            title="前进"
+            className="rounded-lg border border-stone-200 p-1.5 text-stone-700 hover:bg-stone-100 disabled:opacity-35"
+          >
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              isLoadingPage ? webviewRef.current?.stop() : webviewRef.current?.reload()
+            }
+            title={isLoadingPage ? '停止加载' : '刷新页面'}
+            className="rounded-lg border border-stone-200 p-1.5 text-stone-700 hover:bg-stone-100"
+          >
+            {isLoadingPage ? (
+              <X className="h-3.5 w-3.5 text-rose-600" />
+            ) : (
+              <RotateCw className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
+        {/* Address Bar */}
+        <form onSubmit={handleNavigateSubmit} className="min-w-[220px] flex-1">
+          <div className="flex items-center gap-2 rounded-xl border border-stone-300 bg-stone-50 px-3 py-1 focus-within:border-amber-600 focus-within:bg-white">
+            <Globe className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+            <input
+              type="text"
+              value={addressInput}
+              onChange={(e) => setAddressInput(e.target.value)}
+              placeholder="输入任意英文网页网址，回车直接打开..."
+              className="w-full bg-transparent text-xs text-stone-800 outline-none"
+            />
+            {isLoadingPage && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600" />}
+          </div>
+        </form>
+
+        {/* Right Quick Actions */}
+        <div className="flex items-center gap-1.5">
+          {snapshotNotice && (
+            <span className="flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] text-emerald-700">
+              <Check className="h-3 w-3" />
+              {snapshotNotice}
+            </span>
+          )}
+
+          <button
+            type="button"
+            disabled={savingSnapshot}
+            onClick={handleSaveSnapshotToShelf}
+            className="flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+          >
+            <BookmarkPlus className="h-3.5 w-3.5 text-amber-700" />
+            {linkedDoc?.sourceRef === currentUrl ? '更新书架快照' : '存入书架'}
+          </button>
+
+          {linkedDoc && linkedDoc.blocks.length > 0 && onSwitchToPureReader && (
+            <button
+              type="button"
+              onClick={() => onSwitchToPureReader(linkedDoc)}
+              className="flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              纯净排版
+            </button>
+          )}
+
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setShowModeMenu((v) => !v)}
+              className="flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-xs text-stone-700 hover:bg-stone-100"
+            >
+              <Info className="h-3.5 w-3.5 text-amber-700" />
+              {settings.analysisMode === 'selection_only' ? '纯划选' : '自动词汇'}
+            </button>
+            {showModeMenu && (
+              <div className="absolute top-9 right-0 z-30 w-64 rounded-xl border border-stone-200 bg-white p-2 shadow-xl">
+                {[
+                  {
+                    id: 'light_ondemand' as AnalysisMode,
+                    label: '自动提取当前页生词 + 按需语法',
+                  },
+                  {
+                    id: 'selection_only' as AnalysisMode,
+                    label: '纯划选模式（仅划选网页文字时解析）',
+                  },
+                ].map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={async () => {
+                      await onUpdateSettings({ analysisMode: m.id });
+                      setShowModeMenu(false);
+                    }}
+                    className={`w-full rounded-lg px-2.5 py-2 text-left text-xs ${
+                      settings.analysisMode === m.id
+                        ? 'bg-amber-50 font-semibold text-amber-900'
+                        : 'text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => noteDrawerRef.current?.toggle()}
+            title={
+              noteShortcutLabel
+                ? `显示/隐藏底部笔记栏 (${noteShortcutLabel})`
+                : '显示/隐藏底部笔记栏'
+            }
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
+              noteDrawerState.visible
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            <NotebookPen className="h-3.5 w-3.5 text-amber-700" />
+            <span>笔记</span>
+            {noteDrawerState.charCount > 0 && (
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+            )}
+            {noteShortcutLabel && (
+              <kbd className="hidden rounded bg-white/80 px-1 py-0.2 font-sans text-[10px] text-stone-500 ring-1 ring-stone-200 sm:inline">
+                {noteShortcutLabel}
+              </kbd>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              speech.isSpeaking ? speech.stop() : speech.speakSentences(pageSentences, 0)
+            }
+            className="hidden items-center gap-1 rounded-lg bg-stone-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-stone-800 xl:flex"
+          >
+            {speech.isSpeaking ? (
+              <>
+                <Square className="h-3 w-3" />
+                停止朗读
+              </>
+            ) : (
+              <>
+                <Play className="h-3 w-3" />
+                朗读本页
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            disabled={
+              grammarLoading ||
+              pageSentences.length === 0 ||
+              analyzedPageCount >= pageSentences.length
+            }
+            onClick={() => runPageBatchAnalysis(false)}
+            className="flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-55"
+          >
+            <Sparkles className="h-3 w-3" />
+            {topBatchLabel}
+          </button>
+        </div>
+      </div>
+
+      {/* Three-Pane Body */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div style={{ width: leftWidth }} className="h-full shrink-0 overflow-hidden">
+          <VocabPanel
+            words={words}
+            loading={vocabLoading}
+            filterLevel={filterLevel}
+            onChangeFilter={setFilterLevel}
+            includeMastered={includeMastered}
+            onToggleIncludeMastered={() => setIncludeMastered((v) => !v)}
+            selectionLabel={selectionLabel}
+            onClearSelection={() => {
+              setWebSelection(null);
+              setSelectionGrammar([]);
+              setGrammarError(null);
+            }}
+            highlightedWord={highlightedWord}
+            onSelectWord={handleSelectWord}
+            onSpeakWord={(w) => speech.speakSingleText(w)}
+            onBookmarkWord={handleBookmarkWord}
+            onMarkMastered={handleMarkMastered}
+          />
+        </div>
+
+        <div
+          onMouseDown={() => {
+            draggingSide.current = 'left';
+            setIsDraggingSplitter(true);
+          }}
+          className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
+        />
+
+        {/* Center: Real Live Browser Webview */}
+        <div className="relative min-w-0 flex-1 bg-white">
+          <webview
+            ref={(el) => {
+              webviewRef.current = el as ElectronWebviewElement | null;
+            }}
+            src={initialUrl}
+            partition="persist:syntaxdesk-web"
+            allowpopups
+            className="h-full w-full"
+          />
+          {(isDraggingSplitter || isDraggingNoteDrawer) && (
+            <div
+              className={`absolute inset-0 z-40 bg-transparent ${
+                isDraggingNoteDrawer ? 'cursor-row-resize' : 'cursor-col-resize'
+              }`}
+            />
+          )}
+        </div>
+
+        <div
+          onMouseDown={() => {
+            draggingSide.current = 'right';
+            setIsDraggingSplitter(true);
+          }}
+          className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
+        />
+
+        <div style={{ width: rightWidth }} className="h-full shrink-0 overflow-hidden">
+          <GrammarPanel
+            grammarItems={displayedGrammar}
+            loading={grammarLoading}
+            errorMsg={grammarError}
+            targetDescription={targetDescription}
+            canAnalyze={pageSentences.length > 0 || selectionSentences.length > 0}
+            hasSelectionOrFocus={Boolean(webSelection)}
+            onAnalyzeCurrent={(force) => runSelectionAnalysis(Boolean(force))}
+            analyzeButtonLabel={webSelection ? 'AI 精析选中' : 'AI 语法精析'}
+            onOpenSettings={onOpenSettings}
+            onBookmarkGrammar={handleBookmarkGrammar}
+            bookmarkedKeys={bookmarkedGrammarKeys}
+            speechSupported={speech.supported}
+            engineLabel={speech.activeEngineLabel}
+            voices={speech.voices}
+            selectedVoiceURI={speech.selectedVoiceURI}
+            onSelectVoice={speech.setSelectedVoiceURI}
+            rate={speech.rate}
+            onChangeRate={speech.setRate}
+            isSpeaking={speech.isSpeaking}
+            isPaused={speech.isPaused}
+            onSpeakAll={() => speech.speakSentences(pageSentences, 0)}
+            onSpeakTarget={() => {
+              if (webSelection) speech.speakSingleText(webSelection.text);
+            }}
+            onTogglePause={speech.togglePause}
+            onStopSpeech={speech.stop}
+            onSpeakSentence={(s) => speech.speakSentences([s], 0)}
+            quickTranslation={quickTranslation}
+            onQuoteQuickTranslation={handleQuoteQuickTranslation}
+            onSaveGrammarToNote={handleSaveGrammarToNote}
+            onClickGrammarSentence={(sid) => {
+              const target =
+                selectionSentences.find((s) => s.id === sid) ??
+                pageSentences.find((s) => s.id === sid);
+              if (target) {
+                webviewRef.current?.findInPage(target.text.slice(0, 48), { matchCase: false });
+              }
+            }}
+          />
+        </div>
+      </div>
+
+      <NoteDrawer
+        ref={noteDrawerRef}
+        documentId={noteDocumentId}
+        documentTitle={noteDocumentTitle}
+        sourceUrl={currentUrl}
+        toggleShortcut={settings.shortcutToggleNotes}
+        onDragHeightChange={setIsDraggingNoteDrawer}
+        onOpenNotesLibrary={onOpenNotesLibrary}
+        onDrawerStateChange={setNoteDrawerState}
+      />
+    </div>
+  );
+}

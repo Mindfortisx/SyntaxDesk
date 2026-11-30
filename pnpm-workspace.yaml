@@ -1,0 +1,8 @@
+packages:
+  - "."
+
+allowBuilds:
+  esbuild: true
+  electron: true
+  msedge-tts: true
+  electron-winstaller: false

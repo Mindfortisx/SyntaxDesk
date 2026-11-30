@@ -1,0 +1,246 @@
+export type VocabFilterLevel =
+  | 'all'
+  | 'hide_basic'
+  | 'hide_zk'
+  | 'hide_gk'
+  | 'hide_cet4'
+  | 'hide_cet6';
+
+export type AnalysisMode =
+  | 'light_ondemand'
+  | 'scroll_stream'
+  | 'full_preanalyze'
+  | 'selection_only';
+
+export type EngineMode = 'hybrid_saving' | 'cloud_hq';
+
+export type LLMProvider = 'openai_compat' | 'gemini';
+
+export type OcrMode = 'mac_vision' | 'cloud_vlm';
+
+export type HybridTtsEngine = 'edge' | 'browser';
+
+export type TtsStatusEngine = 'edge' | 'cloud_openai' | 'browser';
+
+export interface DocumentChapter {
+  id: string;
+  title: string;
+  startBlockIndex: number;
+  endBlockIndex: number;
+}
+
+export interface SentenceItem {
+  id: string;
+  blockId: string;
+  text: string;
+}
+
+export type BlockType = 'h1' | 'h2' | 'h3' | 'p' | 'blockquote' | 'code' | 'li';
+
+export interface DocumentBlock {
+  id: string;
+  type: BlockType;
+  text: string;
+  sentences: SentenceItem[];
+}
+
+export type DocumentSourceType = 'url' | 'text' | 'file' | 'sample';
+
+export interface DocumentSummary {
+  id: string;
+  title: string;
+  sourceType: DocumentSourceType;
+  sourceRef: string;
+  wordCount: number;
+  sentenceCount: number;
+  progressRatio: number;
+  lastSentenceId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+  blocks: DocumentBlock[];
+  chapters: DocumentChapter[];
+}
+
+export interface VocabItem {
+  word: string;
+  lemma: string;
+  phonetic: string;
+  pos: string;
+  translation: string;
+  contextMeaning?: string;
+  isVerb: boolean;
+  verbTense?: string;
+  verbForms?: string;
+  tags: string[];
+  difficultyLabel: string;
+  count: number;
+  sentenceIds: string[];
+  exampleSentence: string;
+  exampleSentenceId: string;
+  isMastered: boolean;
+  isBookmarked: boolean;
+  source: 'dict' | 'ai' | 'merged';
+}
+
+export interface SentenceStructurePart {
+  role: string;
+  text: string;
+  note?: string;
+}
+
+export interface GrammarPoint {
+  title: string;
+  explanation: string;
+}
+
+export interface PhraseItem {
+  phrase: string;
+  meaning: string;
+}
+
+export interface SentenceGrammar {
+  sentenceId: string;
+  sentenceText: string;
+  translation: string;
+  structureSummary: string;
+  structureParts: SentenceStructurePart[];
+  grammarPoints: GrammarPoint[];
+  phrases: PhraseItem[];
+  cached?: boolean;
+  source: 'ai';
+}
+
+export interface DeepAnalysisResponse {
+  words: VocabItem[];
+  sentences: SentenceGrammar[];
+  cached: boolean;
+  provider: LLMProvider;
+  model: string;
+}
+
+export type ReviewRating = 'again' | 'hard' | 'good' | 'easy';
+
+export interface BookmarkItem {
+  id: string;
+  kind: 'word' | 'grammar';
+  keyText: string;
+  lemma: string | null;
+  phonetic: string | null;
+  verbInfo: string | null;
+  title: string;
+  content: string;
+  sentenceText: string;
+  documentId: string;
+  documentTitle: string;
+  sentenceId: string;
+  note: string;
+  createdAt: string;
+  srsInterval: number;
+  srsRepetitions: number;
+  srsEase: number;
+  srsNextReviewAt: string;
+  srsLastReviewedAt: string | null;
+  srsLapses: number;
+}
+
+export interface BookmarkCreateInput {
+  kind: 'word' | 'grammar';
+  keyText: string;
+  lemma?: string | null;
+  phonetic?: string | null;
+  verbInfo?: string | null;
+  title: string;
+  content: string;
+  sentenceText: string;
+  documentId: string;
+  documentTitle: string;
+  sentenceId: string;
+  note?: string;
+}
+
+export interface DailyReviewStat {
+  date: string;
+  count: number;
+  passCount: number;
+  againCount: number;
+}
+
+export interface ReviewStats {
+  totalBookmarks: number;
+  wordBookmarks: number;
+  grammarBookmarks: number;
+  dueTodayCount: number;
+  reviewedTodayCount: number;
+  masteredBookmarksCount: number;
+  masteredVocabCount: number;
+  streakDays: number;
+  dailyHistory: DailyReviewStat[];
+}
+
+export type IntervalPreview = Record<ReviewRating, string>;
+
+export interface MasteredWordItem {
+  lemma: string;
+  wordSample: string;
+  createdAt: string;
+}
+
+export interface AppSettings {
+  analysisMode: AnalysisMode;
+  engineMode: EngineMode;
+  llmProvider: LLMProvider;
+  openaiBaseUrl: string;
+  openaiApiKey: string;
+  openaiModel: string;
+  geminiApiKey: string;
+  geminiModel: string;
+  defaultVocabFilter: VocabFilterLevel;
+  speechRate: number;
+  speechVoice: string;
+  ocrMode: OcrMode;
+  hybridTtsEngine: HybridTtsEngine;
+  edgeTtsVoice: string;
+  cloudTtsBaseUrl: string;
+  cloudTtsApiKey: string;
+  cloudTtsModel: string;
+  cloudTtsVoice: string;
+  shortcutToggleNotes: string;
+}
+
+export interface DictStats {
+  totalCount: number;
+  taggedCount: number;
+  source: 'ecdict' | 'seed' | 'empty';
+}
+
+export interface NoteItem {
+  id: string;
+  title: string;
+  content: string;
+  documentId: string | null;
+  documentTitle: string;
+  sourceUrl: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NoteCreateInput {
+  title?: string;
+  content?: string;
+  documentId?: string | null;
+  documentTitle?: string;
+  sourceUrl?: string;
+  tags?: string[];
+}
+
+export interface NoteUpdateInput {
+  title?: string;
+  content?: string;
+  documentTitle?: string;
+  sourceUrl?: string;
+  tags?: string[];
+}
