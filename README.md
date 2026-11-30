@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/ci.yml)
 [![Release](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/release.yml/badge.svg)](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-amber.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-stone.svg)](https://github.com/MindfortisX/SyntaxDesk/releases)
 [![Node](https://img.shields.io/badge/Node-%3E%3D22.13.0-green.svg)](https://nodejs.org/)
 
@@ -149,8 +149,10 @@ Windows 和 Linux 用户遇到**纯图片扫描件 PDF**时，请在「设置 �
 
 ---
 
-## 开源许可与致谢
+## 开源许可与商业授权
 
-- 本项目基于 [MIT License](./LICENSE) 开源发布。
+- **开源协议**：本项目采用 [GNU Affero General Public License v3.0（AGPL-3.0）](./LICENSE) 开源发布。个人学习与开源社区可免费使用；任何对本项目的修改分发或作为网络服务对外提供时，均须遵循 AGPL-3.0 开源同享条款。
+- **商业授权（Dual Licensing）**：如需将本项目用于闭源商业分发、集成至闭源商业产品或豁免 AGPL-3.0 开源义务，请通过 [GitHub Issues](https://github.com/Mindfortisx/SyntaxDesk/issues) 联系作者 `@Mindfortisx` 获取单独的商业授权。
+- **名称与标识声明**：`SyntaxDesk` 名称与相关标识归原作者所有，第三方衍生版本不得直接使用相同名称对外分发或产生官方归属误导。
 - 所使用的全部第三方开源组件及其许可协议清单请参阅 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。
 - 欢迎查阅 [CONTRIBUTING.md](./CONTRIBUTING.md) 参与贡献，或查看 [CHANGELOG.md](./CHANGELOG.md) 了解版本演进。

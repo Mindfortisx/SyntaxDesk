@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "Local-first English deep-reading workbench for technical docs and academic papers (macOS / Windows / Linux)",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "author": "Mindfortisx <326082045+Mindfortisx@users.noreply.github.com>",
   "homepage": "https://github.com/MindfortisX/SyntaxDesk#readme",
   "repository": {

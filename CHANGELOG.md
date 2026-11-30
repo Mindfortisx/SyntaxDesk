@@ -5,6 +5,11 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- 将项目开源协议由 `MIT` 切换为 `AGPL-3.0-only`，补充商业双授权说明、贡献者双授权条款与 `SyntaxDesk` 名称保留声明。
+
 ## [0.1.3] - 2026-11-30
 
 ### Fixed

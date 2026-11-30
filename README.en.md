@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/ci.yml/badge.svg)](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/ci.yml)
 [![Release](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/release.yml/badge.svg)](https://github.com/MindfortisX/SyntaxDesk/actions/workflows/release.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-amber.svg)](./LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-amber.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-stone.svg)](https://github.com/MindfortisX/SyntaxDesk/releases)
 [![Node](https://img.shields.io/badge/Node-%3E%3D22.13.0-green.svg)](https://nodejs.org/)
 
@@ -130,6 +130,8 @@ Standard text-based PDFs, DOCX, EPUB, and web imports work out of the box everyw
 
 See [SECURITY.md](./SECURITY.md) and [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md) for details.
 
-## License
+## License & Commercial Licensing
 
-[MIT](./LICENSE) © 2026 MindfortisX
+- **Open-Source License**: SyntaxDesk is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE). Personal use and open-source usage are free; any modified redistribution or network service deployment must comply with AGPL-3.0 copyleft requirements.
+- **Commercial License (Dual Licensing)**: If you want to distribute closed-source derivatives, embed SyntaxDesk into proprietary commercial products, or obtain terms without AGPL-3.0 copyleft obligations, please contact `@Mindfortisx` via [GitHub Issues](https://github.com/Mindfortisx/SyntaxDesk/issues) for a commercial license.
+- **Trademark Notice**: The `SyntaxDesk` name and branding belong to the original author; third-party derivatives must not use the same name in a way that implies official endorsement.

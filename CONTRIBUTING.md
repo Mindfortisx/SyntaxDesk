@@ -47,3 +47,7 @@ pnpm build
 1. Fork 本仓库并从 `main` 创建特性分支（如 `feat/your-feature` 或 `fix/issue-desc`）。
 2. 完成修改后，在本地确保 `pnpm test`、`npx tsc --noEmit --noUnusedLocals --noUnusedParameters` 与 `pnpm build` 全部通过。
 3. 填写 PR 模板中的变更说明与验证记录并提交审核。
+
+## 贡献者授权声明
+
+向本仓库提交 Pull Request 即表示你对所提交代码拥有合法权利，并同意项目维护者在 [AGPL-3.0](./LICENSE) 及商业双授权模式下共同分发该贡献。
