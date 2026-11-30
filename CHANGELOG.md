@@ -5,7 +5,11 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.4] - 2026-12-01
+
+### Added
+- **右侧栏空间自适应分配**：免 AI 即时翻译支持限高滚动与「展开/收起」，存在 AI 句法拆解时自动折叠让位、顶部朗读音色折叠，并在命中专业术语时展示防误读纠偏提示。
+- **学术论文专业词汇三层防误读闭环**：新增本机 `term_glossary` 术语库表与 20 条高频易误译学术缩写/多词术语初始种子（如 `LLMs` -> 大型语言模型，优先覆盖通用词典误译）、放开科研缩写与驼峰术语识别、支持左栏单点「AI 查专业义」及手动内联纠偏并永久离线复用。
 
 ### Changed
 - 将项目开源协议由 `MIT` 切换为 `AGPL-3.0-only`，补充商业双授权说明、贡献者双授权条款与 `SyntaxDesk` 名称保留声明。
