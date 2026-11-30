@@ -376,7 +376,20 @@ export function WebBrowserReader({
     wv.addEventListener('page-title-updated', onTitleUpdated);
     wv.addEventListener('ipc-message', onIpcMessage);
 
+    // 兜底同步：从空欢迎页切换而来时，dom-ready/did-stop-loading 可能早于监听挂载完成
+    const fallbackTimer = window.setTimeout(() => {
+      syncNavState();
+      syncShortcutsToWebview();
+      try {
+        wv.send('rc:request-content');
+        setIsLoadingPage(false);
+      } catch {
+        // webview 尚未就绪时忽略，由后续生命周期事件接管
+      }
+    }, 450);
+
     return () => {
+      window.clearTimeout(fallbackTimer);
       wv.removeEventListener('dom-ready', onDomReady);
       wv.removeEventListener('did-start-loading', onStartLoading);
       wv.removeEventListener('did-stop-loading', onStopLoading);
@@ -385,7 +398,7 @@ export function WebBrowserReader({
       wv.removeEventListener('page-title-updated', onTitleUpdated);
       wv.removeEventListener('ipc-message', onIpcMessage);
     };
-  }, [linkedDoc, onDocumentSaved]);
+  }, [hasActiveUrl, linkedDoc, onDocumentSaved]);
 
   // 监听左右分栏分隔条拖拽事件
   useEffect(() => {

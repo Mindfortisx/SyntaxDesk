@@ -5,6 +5,11 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-11-30
+
+### Fixed
+- 修复从空网页伴读欢迎页首次导航到目标网页时，`webview` 事件监听未能重新挂载导致左侧词汇列表与正文提取停留在 0 的问题，并补充就绪兜底内容同步。
+
 ## [0.1.2] - 2026-11-30
 
 ### Fixed
