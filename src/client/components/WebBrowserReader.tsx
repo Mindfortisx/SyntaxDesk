@@ -109,7 +109,7 @@ export function WebBrowserReader({
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressInput, setAddressInput] = useState(initialUrl);
   const [pageTitle, setPageTitle] = useState(initialLinkedDoc?.title || initialUrl);
-  const [isLoadingPage, setIsLoadingPage] = useState(true);
+  const [isLoadingPage, setIsLoadingPage] = useState(Boolean(initialUrl));
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
 
@@ -170,14 +170,28 @@ export function WebBrowserReader({
   }, [settings.defaultVocabFilter]);
 
   useEffect(() => {
-    const wv = webviewRef.current;
-    if (!wv || !initialUrl) return;
     setCurrentUrl(initialUrl);
     setAddressInput(initialUrl);
-    if (wv.src !== initialUrl) {
+    if (!initialUrl) {
+      setPageTitle('');
+      setIsLoadingPage(false);
+      setCanGoBack(false);
+      setCanGoForward(false);
+      setParagraphs([]);
+      setWebSelection(null);
+      setWords([]);
+      setPageGrammarMap(new Map());
+      setSelectionGrammar([]);
+      setGrammarError(null);
+      return;
+    }
+    const wv = webviewRef.current;
+    setPageTitle(initialLinkedDoc?.title || initialUrl);
+    if (wv && wv.src !== initialUrl) {
+      setIsLoadingPage(true);
       wv.src = initialUrl;
     }
-  }, [initialUrl]);
+  }, [initialUrl, initialLinkedDoc]);
 
   useEffect(() => {
     api
@@ -226,10 +240,12 @@ export function WebBrowserReader({
     refreshVocab();
   }, [refreshVocab]);
 
-  // Attach Electron webview lifecycle & IPC listeners
+  const hasActiveUrl = Boolean(currentUrl);
+
+  // Attach Electron webview lifecycle & IPC listeners when webview is mounted
   useEffect(() => {
     const wv = webviewRef.current;
-    if (!wv) return;
+    if (!hasActiveUrl || !wv) return;
 
     /** 同步浏览器前进/后退按钮可用状态、当前 URL 与网页标题。 */
     const syncNavState = () => {
@@ -393,16 +409,29 @@ export function WebBrowserReader({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, []);
+  }, [hasActiveUrl]);
+
+  /** 打开指定英文网页地址（兼容从空欢迎页首次加载与已在浏览页内跳转）。 */
+  const navigateToUrl = (rawUrl: string) => {
+    const target = normalizeUserUrl(rawUrl);
+    if (!target) return;
+    const wasEmpty = !currentUrl;
+    setParagraphs([]);
+    setWebSelection(null);
+    setSelectionGrammar([]);
+    setGrammarError(null);
+    setIsLoadingPage(true);
+    setCurrentUrl(target);
+    setAddressInput(target);
+    if (!wasEmpty && webviewRef.current) {
+      webviewRef.current.loadURL(target).catch(() => {});
+    }
+  };
 
   /** 提交顶部地址栏输入的网址并控制 webview 跳转。 */
   const handleNavigateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const target = normalizeUserUrl(addressInput);
-    if (!target || !webviewRef.current) return;
-    setCurrentUrl(target);
-    setAddressInput(target);
-    webviewRef.current.loadURL(target).catch(() => {});
+    navigateToUrl(addressInput);
   };
 
   /** 点击左侧词汇时在原网页内联动高亮搜索该词。 */
@@ -719,11 +748,12 @@ export function WebBrowserReader({
           </button>
           <button
             type="button"
+            disabled={!currentUrl}
             onClick={() =>
               isLoadingPage ? webviewRef.current?.stop() : webviewRef.current?.reload()
             }
             title={isLoadingPage ? '停止加载' : '刷新页面'}
-            className="rounded-lg border border-stone-200 p-1.5 text-stone-700 hover:bg-stone-100"
+            className="rounded-lg border border-stone-200 p-1.5 text-stone-700 hover:bg-stone-100 disabled:opacity-35"
           >
             {isLoadingPage ? (
               <X className="h-3.5 w-3.5 text-rose-600" />
@@ -759,12 +789,12 @@ export function WebBrowserReader({
 
           <button
             type="button"
-            disabled={savingSnapshot}
+            disabled={savingSnapshot || !currentUrl}
             onClick={handleSaveSnapshotToShelf}
             className="flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
           >
             <BookmarkPlus className="h-3.5 w-3.5 text-amber-700" />
-            {linkedDoc?.sourceRef === currentUrl ? '更新书架快照' : '存入书架'}
+            {linkedDoc?.sourceRef === currentUrl && currentUrl ? '更新书架快照' : '存入书架'}
           </button>
 
           {linkedDoc && linkedDoc.blocks.length > 0 && onSwitchToPureReader && (
@@ -913,17 +943,64 @@ export function WebBrowserReader({
           className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
         />
 
-        {/* Center: Real Live Browser Webview */}
+        {/* Center: Real Live Browser Webview or Empty Welcome State */}
         <div className="relative min-w-0 flex-1 bg-white">
-          <webview
-            ref={(el) => {
-              webviewRef.current = el as ElectronWebviewElement | null;
-            }}
-            src={initialUrl}
-            partition="persist:syntaxdesk-web"
-            allowpopups
-            className="h-full w-full"
-          />
+          {currentUrl ? (
+            <webview
+              ref={(el) => {
+                webviewRef.current = el as ElectronWebviewElement | null;
+              }}
+              src={currentUrl}
+              partition="persist:syntaxdesk-web"
+              allowpopups
+              className="h-full w-full"
+            />
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center bg-[#faf7f2] px-6 text-center">
+              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-800">
+                <Globe className="h-7 w-7" />
+              </div>
+              <h2 className="text-lg font-bold text-stone-900">原网页伴读工作台</h2>
+              <p className="mt-2 max-w-md text-xs leading-relaxed text-stone-500">
+                在上方地址栏（或下方输入框）输入任意英文技术文档、论文主页网址即可实时伴读，保留原网页代码、目录与公式，并与左右两栏词典/AI 句法解析联动。
+              </p>
+              <form
+                onSubmit={handleNavigateSubmit}
+                className="mt-5 flex w-full max-w-lg items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={addressInput}
+                  onChange={(e) => setAddressInput(e.target.value)}
+                  placeholder="例如 https://react-lm.github.io/"
+                  className="flex-1 rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs text-stone-800 outline-none focus:border-amber-600"
+                />
+                <button
+                  type="submit"
+                  className="rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-medium text-white hover:bg-stone-800"
+                >
+                  打开网页
+                </button>
+              </form>
+              <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px] text-stone-500">
+                <span>快捷试读：</span>
+                {[
+                  { label: 'ReAct 论文主页', url: 'https://react-lm.github.io/' },
+                  { label: 'MDN JS 指南', url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide' },
+                  { label: 'Python 官方教程', url: 'https://docs.python.org/3/tutorial/' },
+                ].map((sample) => (
+                  <button
+                    key={sample.url}
+                    type="button"
+                    onClick={() => navigateToUrl(sample.url)}
+                    className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-stone-700 hover:border-amber-400 hover:bg-amber-50"
+                  >
+                    {sample.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           {(isDraggingSplitter || isDraggingNoteDrawer) && (
             <div
               className={`absolute inset-0 z-40 bg-transparent ${

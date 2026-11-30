@@ -1,6 +1,6 @@
 {
   "name": "syntaxdesk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Local-first English deep-reading workbench for technical docs and academic papers (macOS / Windows / Linux)",
@@ -41,9 +41,9 @@
     "dict:init": "tsx scripts/import-ecdict.ts",
     "test": "tsx --test tests/core.test.ts",
     "dist:dir": "pnpm run build && electron-builder --dir",
-    "dist:mac": "pnpm run build && electron-builder --mac",
-    "dist:win": "pnpm run build && electron-builder --win",
-    "dist:linux": "pnpm run build && electron-builder --linux"
+    "dist:mac": "pnpm run build && electron-builder --mac --publish never",
+    "dist:win": "pnpm run build && electron-builder --win --publish never",
+    "dist:linux": "pnpm run build && electron-builder --linux --publish never"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
@@ -76,6 +76,7 @@
   "build": {
     "appId": "com.mindfortisx.syntaxdesk",
     "productName": "SyntaxDesk",
+    "publish": null,
     "directories": {
       "output": "release",
       "buildResources": "build"

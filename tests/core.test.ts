@@ -496,10 +496,27 @@ test('parseEpubBuffer extracts book title, chapters, and blocks cleanly', async 
   assert.ok(parsed.blocks.some((b) => b.text.includes('Past perfect passive indicates')));
 });
 
-/** 构造仅包含单段文字流与标准 Type1 字体的最小合法 PDF 测试字节流。 */
+/** 构造仅包含自动换行文字流与标准 Type1 字体的最小合法 PDF 测试字节流（兼容三端字体度量）。 */
 function buildMinimalTextPdf(text: string): Buffer {
-  const escaped = text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
-  const stream = `BT /F1 14 Tf 50 720 Td (${escaped}) Tj ET`;
+  const words = text.split(/\s+/);
+  const lines: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    if (cur && cur.length + 1 + w.length > 52) {
+      lines.push(cur);
+      cur = w;
+    } else {
+      cur = cur ? `${cur} ${w}` : w;
+    }
+  }
+  if (cur) lines.push(cur);
+
+  const ops = lines.map((line, idx) => {
+    const escaped = line.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+    const pos = idx === 0 ? '50 740 Td' : '0 -22 Td';
+    return `${pos} (${escaped}) Tj`;
+  });
+  const stream = `BT /F1 12 Tf ${ops.join(' ')} ET`;
   const objs = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
     '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
@@ -1202,4 +1219,54 @@ test('Cross-platform data dir, legacy DB migration, static asset serving, and no
     else process.env.DOCSYNTAX_DATA_DIR = prevDocDir;
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test('Academic vocab matching handles derived roots (Synergizing/interpretability), hyphenated compounds, and unknown academic fallback', async () => {
+  const { seedCoreWordsIfEmpty } = await import('../src/server/services/dictImport.js');
+  const { extractLocalVocab } = await import('../src/server/services/vocab.js');
+  const db = createDatabase(':memory:');
+  seedCoreWordsIfEmpty(db);
+
+  // 刻意删除 synergize 以验证仅存在同源词 synergy 时也能识别 Synergizing
+  db.prepare('DELETE FROM dictionary WHERE word IN (?, ?)').run('synergize', 'synergizing');
+  db.prepare(
+    `INSERT OR REPLACE INTO dictionary (word, phonetic, definition, translation, pos, collins, oxford, tag, bnc, frq, exchange)
+     VALUES (?, ?, '', ?, ?, 3, 1, 'cet4 ielts', 3000, 3000, '')`
+  ).run('specific', 'spəˈsɪfɪk', 'adj. 明确的；具体的', 'a:100');
+
+  const items = extractLocalVocab(
+    db,
+    [
+      {
+        id: 's1',
+        blockId: 'b1',
+        text: 'Synergizing task-specific reasoning improves interpretability for HotpotQA, Shunyu Yao, LLMs, and agenticizing workflows.',
+      },
+    ],
+    'hide_basic'
+  );
+
+  const byLower = new Map(items.map((w) => [w.word.toLowerCase(), w]));
+
+  const syn = byLower.get('synergizing');
+  assert.ok(syn, 'Synergizing should be matched via derived root synergy');
+  assert.ok(syn.translation.includes('协同'));
+  assert.ok(syn.translation.includes('synergy'));
+  assert.equal(syn.isVerb, true);
+
+  const interp = byLower.get('interpretability');
+  assert.ok(interp, 'interpretability should be matched via derived root interpret');
+  assert.ok(interp.translation.includes('解释'));
+
+  assert.ok(byLower.has('specific'), 'task-specific should split hyphenated words and match specific');
+
+  const agenticizing = byLower.get('agenticizing');
+  assert.ok(agenticizing, 'unlisted academic term agenticizing should be preserved as fallback item');
+  assert.equal(agenticizing.difficultyLabel, '未收录');
+
+  assert.equal(byLower.has('hotpotqa'), false, 'camelCase proper noun HotpotQA should be filtered');
+  assert.equal(byLower.has('shunyu'), false, 'person name Shunyu should be filtered');
+  assert.equal(byLower.has('llms'), false, 'all-caps acronym LLMs should be filtered');
+
+  db.close();
 });

@@ -20,6 +20,7 @@ interface LibraryViewProps {
   onOpenDocument: (id: string) => void;
   onRefreshDocuments: () => Promise<void>;
   onDocumentUpdated: (doc: DocumentDetail) => Promise<void> | void;
+  onDocumentDeleted?: (id: string, sourceRef?: string) => void;
 }
 
 type ImportTab = 'url' | 'text' | 'file';
@@ -30,6 +31,7 @@ export function LibraryView({
   onOpenDocument,
   onRefreshDocuments,
   onDocumentUpdated,
+  onDocumentDeleted,
 }: LibraryViewProps) {
   const [tab, setTab] = useState<ImportTab>('url');
   const [urlInput, setUrlInput] = useState('');
@@ -104,11 +106,13 @@ export function LibraryView({
     }
   };
 
-  /** 确认并从书架删除指定文档。 */
+  /** 确认并从书架删除指定文档，并通知外层重置关联阅读或网页伴读态。 */
   const handleDelete = async (id: string, title: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!window.confirm(`确定从书架移除《${title}》吗？`)) return;
+    const targetDoc = documents.find((d) => d.id === id);
     await api.deleteDocument(id);
+    onDocumentDeleted?.(id, targetDoc?.sourceRef);
     await onRefreshDocuments();
   };
 

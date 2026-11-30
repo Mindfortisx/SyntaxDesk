@@ -263,24 +263,171 @@ function formatVerbForms(exchange: string): string | undefined {
   return parts.length > 0 ? parts.join(' · ') : undefined;
 }
 
+const UNKNOWN_NOISE_WORDS = new Set([
+  'nbsp', 'http', 'https', 'html', 'json', 'yaml', 'toml', 'arxiv',
+  'bibtex', 'github', 'email', 'localhost', 'utf8', 'mailto',
+]);
+
+const ACADEMIC_SUFFIX_RE =
+  /(ing|ed|ize|ise|izes|ises|ized|ised|izing|ising|ization|isation|ity|ability|ibility|ment|ness|tion|sion|ous|ive|able|ible|ful|less|ly)$/i;
+
+const ACADEMIC_PREFIXES = [
+  'inter', 'super', 'hyper', 'micro', 'macro', 'multi', 'under',
+  'over', 'post', 'meta', 'semi', 'anti', 'auto', 'self', 'fine',
+  'non', 'pre', 'sub', 'mis', 'out', 're', 'un', 'co', 'de',
+];
+
+/** 对单词生成常见英美拼写变体（如 -ize/-ise、-or/-our、-er/-re）。 */
+function expandSpellingVariants(wordLower: string): string[] {
+  const out = new Set<string>();
+  const rules: Array<[RegExp, string]> = [
+    [/izing$/, 'ising'],
+    [/ising$/, 'izing'],
+    [/ized$/, 'ised'],
+    [/ised$/, 'ized'],
+    [/izes$/, 'ises'],
+    [/ises$/, 'izes'],
+    [/ize$/, 'ise'],
+    [/ise$/, 'ize'],
+    [/ization$/, 'isation'],
+    [/isation$/, 'ization'],
+    [/our$/, 'or'],
+    [/or$/, 'our'],
+    [/tre$/, 'ter'],
+    [/ter$/, 'tre'],
+  ];
+  for (const [re, rep] of rules) {
+    if (re.test(wordLower)) {
+      out.add(wordLower.replace(re, rep));
+    }
+  }
+  return Array.from(out);
+}
+
 /** 对词典未收录的屈折词进行简单词尾还原候选猜测。 */
 function guessFallbackCandidates(wordLower: string): string[] {
-  const cands: string[] = [];
-  if (wordLower.endsWith('ies') && wordLower.length > 4) cands.push(`${wordLower.slice(0, -3)}y`);
-  if (wordLower.endsWith('es') && wordLower.length > 3) cands.push(wordLower.slice(0, -2));
-  if (wordLower.endsWith('s') && wordLower.length > 3) cands.push(wordLower.slice(0, -1));
-  if (wordLower.endsWith('ied') && wordLower.length > 4) cands.push(`${wordLower.slice(0, -3)}y`);
+  const cands = new Set<string>();
+  const pushWithVariants = (w: string) => {
+    if (w.length < 2) return;
+    cands.add(w);
+    for (const v of expandSpellingVariants(w)) cands.add(v);
+  };
+
+  for (const v of expandSpellingVariants(wordLower)) pushWithVariants(v);
+  if (wordLower.endsWith('ies') && wordLower.length > 4) pushWithVariants(`${wordLower.slice(0, -3)}y`);
+  if (wordLower.endsWith('es') && wordLower.length > 3) pushWithVariants(wordLower.slice(0, -2));
+  if (wordLower.endsWith('s') && wordLower.length > 3) pushWithVariants(wordLower.slice(0, -1));
+  if (wordLower.endsWith('ied') && wordLower.length > 4) pushWithVariants(`${wordLower.slice(0, -3)}y`);
   if (wordLower.endsWith('ed') && wordLower.length > 4) {
-    cands.push(wordLower.slice(0, -2), wordLower.slice(0, -1));
+    const stem = wordLower.slice(0, -2);
+    pushWithVariants(stem);
+    pushWithVariants(wordLower.slice(0, -1));
+    if (stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2]) {
+      pushWithVariants(stem.slice(0, -1));
+    }
   }
   if (wordLower.endsWith('ing') && wordLower.length > 5) {
     const stem = wordLower.slice(0, -3);
-    cands.push(stem, `${stem}e`);
+    pushWithVariants(stem);
+    pushWithVariants(`${stem}e`);
     if (stem.length > 2 && stem[stem.length - 1] === stem[stem.length - 2]) {
-      cands.push(stem.slice(0, -1));
+      pushWithVariants(stem.slice(0, -1));
     }
   }
-  return cands;
+  return Array.from(cands);
+}
+
+/** 生成学术派生词根候选（覆盖 -izing/-ability/-ation/-ity/-ness 等前后缀回退）。 */
+function guessAcademicRootCandidates(wordLower: string): string[] {
+  const roots = new Set<string>();
+  const add = (w: string) => {
+    if (w.length >= 3 && w !== wordLower) {
+      roots.add(w);
+      for (const v of expandSpellingVariants(w)) {
+        if (v !== wordLower) roots.add(v);
+      }
+    }
+  };
+
+  const izeMatch = wordLower.match(/^(.{3,}?)(izing|ized|izes|ize|ising|ised|ises|ise)$/);
+  if (izeMatch) {
+    const stem = izeMatch[1];
+    add(`${stem}y`);
+    add(stem);
+    add(`${stem}e`);
+    add(`${stem}ic`);
+    add(`${stem}al`);
+  }
+
+  const abilMatch = wordLower.match(/^(.{3,}?)(ability|ibility)$/);
+  if (abilMatch) {
+    const stem = abilMatch[1];
+    add(`${stem}able`);
+    add(`${stem}ible`);
+    add(stem);
+    add(`${stem}e`);
+    add(`${stem}ate`);
+  }
+
+  const tionMatch = wordLower.match(/^(.{3,}?)(ization|isation|ation|ition|tion|sion)$/);
+  if (tionMatch) {
+    const stem = tionMatch[1];
+    add(`${stem}ize`);
+    add(`${stem}ise`);
+    add(`${stem}ate`);
+    add(`${stem}e`);
+    add(stem);
+    add(`${stem}d`);
+    add(`${stem}de`);
+  }
+
+  const simpleSuffixes = [
+    ['ily', 'y'],
+    ['iness', 'y'],
+    ['ity', ''],
+    ['ity', 'e'],
+    ['ness', ''],
+    ['ment', ''],
+    ['able', ''],
+    ['able', 'e'],
+    ['ible', ''],
+    ['ible', 'e'],
+    ['ous', ''],
+    ['ous', 'e'],
+    ['ive', ''],
+    ['ive', 'e'],
+    ['ful', ''],
+    ['less', ''],
+    ['ly', ''],
+  ] as const;
+  for (const [suf, rep] of simpleSuffixes) {
+    if (wordLower.endsWith(suf) && wordLower.length - suf.length >= 3) {
+      add(wordLower.slice(0, -suf.length) + rep);
+    }
+  }
+
+  for (const prefix of ACADEMIC_PREFIXES) {
+    if (wordLower.startsWith(prefix) && wordLower.length - prefix.length >= 4) {
+      const rest = wordLower.slice(prefix.length);
+      add(rest);
+      for (const cand of guessFallbackCandidates(rest)) {
+        add(cand);
+      }
+    }
+  }
+
+  return Array.from(roots);
+}
+
+/** 判断本地词典与词根回退均未命中的词是否为有学习价值的学术/技术生词（过滤人名/专名缩写/HTML噪声）。 */
+function shouldKeepUnknownAcademicWord(rawToken: string, lower: string): boolean {
+  if (lower.length < 5) return false;
+  if (FUNCTION_STOP_WORDS.has(lower) || UNKNOWN_NOISE_WORDS.has(lower)) return false;
+  if (/^[A-Z]{2,}s?$/.test(rawToken)) return false;
+  if (/[a-z][A-Z]/.test(rawToken)) return false;
+  const startsUpper = /^[A-Z]/.test(rawToken);
+  if (startsUpper && !ACADEMIC_SUFFIX_RE.test(lower)) return false;
+  return !startsUpper || (ACADEMIC_SUFFIX_RE.test(lower) && lower.length >= 6);
 }
 
 /** 提取或规范化词汇的中文简明词性缩写（如 n. v. adj.）。 */
@@ -334,6 +481,8 @@ export function extractLocalVocab(
     lemma: string;
     wordEntry: DictRow | null;
     lemmaEntry: DictRow | null;
+    derivedFromRoot?: string;
+    isUnknownFallback?: boolean;
     count: number;
     sentenceIds: string[];
     exampleSentence: string;
@@ -341,55 +490,84 @@ export function extractLocalVocab(
     verbTense?: string;
   }
 
-  const aggMap = new Map<string, OccurrenceAgg>();
-
-  for (const sent of sentences) {
-    for (const seg of wordSegmenter.segment(sent.text)) {
-      if (!seg.isWordLike) continue;
-      const rawToken = seg.segment;
-      if (!/^[A-Za-z][A-Za-z'-]{1,40}$/.test(rawToken)) continue;
-      const lower = rawToken.toLowerCase();
-
-      let wordEntry = lookupDict(lower);
-      let lemma = lower;
-      let lemmaEntry = wordEntry;
-
-      if (wordEntry) {
-        const parsed = parseExchange(wordEntry.exchange);
-        if (parsed.lemma) {
-          lemma = parsed.lemma;
-          lemmaEntry = lookupDict(lemma) ?? wordEntry;
-        }
-      } else {
-        for (const cand of guessFallbackCandidates(lower)) {
-          const candEntry = lookupDict(cand);
-          if (candEntry) {
-            lemma = cand;
-            lemmaEntry = candEntry;
-            break;
-          }
-        }
+  /** 联合精确查询、屈折还原、英美变体与学术派生词根查找词条。 */
+  const resolveToken = (
+    lower: string
+  ): {
+    wordEntry: DictRow | null;
+    lemma: string;
+    lemmaEntry: DictRow | null;
+    derivedFromRoot?: string;
+  } => {
+    const wordEntry = lookupDict(lower);
+    if (wordEntry) {
+      const parsed = parseExchange(wordEntry.exchange);
+      if (parsed.lemma) {
+        const l = parsed.lemma;
+        return { wordEntry, lemma: l, lemmaEntry: lookupDict(l) ?? wordEntry };
       }
+      return { wordEntry, lemma: lower, lemmaEntry: wordEntry };
+    }
 
-      if (!lemmaEntry) continue;
+    for (const cand of guessFallbackCandidates(lower)) {
+      const candEntry = lookupDict(cand);
+      if (candEntry) {
+        return { wordEntry: null, lemma: cand, lemmaEntry: candEntry };
+      }
+    }
 
+    for (const rootCand of guessAcademicRootCandidates(lower)) {
+      const rootEntry = lookupDict(rootCand);
+      if (rootEntry) {
+        return {
+          wordEntry: null,
+          lemma: lower,
+          lemmaEntry: rootEntry,
+          derivedFromRoot: rootCand,
+        };
+      }
+    }
+
+    return { wordEntry: null, lemma: lower, lemmaEntry: null };
+  };
+
+  /** 将单个合规英文词元归并入聚合结果表。 */
+  const processToken = (rawToken: string, sent: SentenceItem, allowHyphenSplit: boolean) => {
+    if (!/^[A-Za-z][A-Za-z'-]{1,40}$/.test(rawToken)) return;
+    const lower = rawToken.toLowerCase();
+
+    const resolved = resolveToken(lower);
+    if (!resolved.lemmaEntry && allowHyphenSplit && rawToken.includes('-')) {
+      const parts = rawToken.split('-').filter((p) => /^[A-Za-z][A-Za-z']{1,30}$/.test(p));
+      if (parts.length >= 2) {
+        for (const p of parts) {
+          processToken(p, sent, false);
+        }
+        return;
+      }
+    }
+
+    if (resolved.lemmaEntry) {
+      const { wordEntry, lemma, lemmaEntry, derivedFromRoot } = resolved;
       const tags = (lemmaEntry.tag || wordEntry?.tag || '')
         .split(/\s+/)
         .map((t) => t.trim().toLowerCase())
         .filter(Boolean);
 
       if (!passesDifficultyFilter(lemma, tags, lemmaEntry.bnc, lemmaEntry.frq, filterLevel)) {
-        continue;
+        return;
       }
 
       const isMastered = masteredSet.has(lemma) || masteredSet.has(lower);
-      if (!includeMastered && isMastered) continue;
+      if (!includeMastered && isMastered) return;
 
-      const verb = isVerbEntry(
-        lemmaEntry.pos || wordEntry?.pos || '',
-        lemmaEntry.translation || wordEntry?.translation || '',
-        wordEntry?.exchange || lemmaEntry.exchange || ''
-      );
+      const looksVerbEnding = /(ing|ed|izes?|ises?|izing|ising|ized|ised)$/i.test(lower);
+      const verb =
+        isVerbEntry(
+          lemmaEntry.pos || wordEntry?.pos || '',
+          lemmaEntry.translation || wordEntry?.translation || '',
+          wordEntry?.exchange || lemmaEntry.exchange || ''
+        ) || (Boolean(derivedFromRoot) && looksVerbEnding);
 
       const tense = verb
         ? inferVerbTenseInSentence(
@@ -411,6 +589,9 @@ export function extractLocalVocab(
         if (!existing.verbTense && tense) {
           existing.verbTense = tense;
         }
+        if (/^[a-z]/.test(rawToken)) {
+          existing.displayWord = rawToken;
+        }
       } else {
         aggMap.set(key, {
           displayWord: rawToken,
@@ -418,6 +599,7 @@ export function extractLocalVocab(
           lemma,
           wordEntry,
           lemmaEntry,
+          derivedFromRoot,
           count: 1,
           sentenceIds: [sent.id],
           exampleSentence: sent.text,
@@ -425,11 +607,75 @@ export function extractLocalVocab(
           verbTense: tense,
         });
       }
+      return;
+    }
+
+    // 本地词典及词根均未命中时，仅保留高价值学术/技术新词，避免漏词
+    if (!shouldKeepUnknownAcademicWord(rawToken, lower)) return;
+    if (!includeMastered && masteredSet.has(lower)) return;
+
+    const key = `${lower}::${lower}`;
+    const existing = aggMap.get(key);
+    if (existing) {
+      existing.count += 1;
+      if (!existing.sentenceIds.includes(sent.id)) {
+        existing.sentenceIds.push(sent.id);
+      }
+      if (/^[a-z]/.test(rawToken)) {
+        existing.displayWord = rawToken;
+      }
+      return;
+    }
+
+    aggMap.set(key, {
+      displayWord: rawToken,
+      lowerWord: lower,
+      lemma: lower,
+      wordEntry: null,
+      lemmaEntry: null,
+      isUnknownFallback: true,
+      count: 1,
+      sentenceIds: [sent.id],
+      exampleSentence: sent.text,
+      exampleSentenceId: sent.id,
+    });
+  };
+
+  const aggMap = new Map<string, OccurrenceAgg>();
+
+  for (const sent of sentences) {
+    for (const seg of wordSegmenter.segment(sent.text)) {
+      if (!seg.isWordLike) continue;
+      processToken(seg.segment, sent, true);
     }
   }
 
-  const results: VocabItem[] = [];
+  const matchedResults: VocabItem[] = [];
+  const unknownResults: VocabItem[] = [];
+
   for (const item of aggMap.values()) {
+    if (item.isUnknownFallback) {
+      const looksLikeVerb = /(ing|ed|izes?|ises?|izing|ising)$/i.test(item.lowerWord);
+      unknownResults.push({
+        word: item.displayWord,
+        lemma: item.lemma,
+        phonetic: '',
+        pos: looksLikeVerb ? 'v./分词' : '',
+        translation: '本地词典暂未收录；点击右侧「AI 语法精析」可结合上下文解析词义，或前往设置同步完整词库。',
+        isVerb: looksLikeVerb,
+        tags: [],
+        difficultyLabel: '未收录',
+        count: item.count,
+        sentenceIds: item.sentenceIds,
+        exampleSentence: item.exampleSentence,
+        exampleSentenceId: item.exampleSentenceId,
+        isMastered: masteredSet.has(item.lemma),
+        isBookmarked: bookmarkedSet.has(item.lemma),
+        source: 'dict',
+      });
+      continue;
+    }
+
     const primary = item.lemmaEntry!;
     const surface = item.wordEntry ?? primary;
     const tags = (primary.tag || surface.tag || '')
@@ -441,19 +687,22 @@ export function extractLocalVocab(
       primary.translation || surface.translation,
       surface.exchange || primary.exchange
     );
-    const phonetic = surface.phonetic || primary.phonetic;
-    const translation =
+    const phonetic = item.derivedFromRoot ? '' : (surface.phonetic || primary.phonetic);
+    const baseTranslation =
       (item.lowerWord !== item.lemma && surface.translation && !surface.translation.includes('的复数')
         ? surface.translation
         : primary.translation) || surface.translation;
+    const translation = item.derivedFromRoot
+      ? `〔词根 ${item.derivedFromRoot}〕${baseTranslation}`
+      : baseTranslation;
 
-    results.push({
+    matchedResults.push({
       word: item.displayWord,
       lemma: item.lemma,
       phonetic: phonetic ? `/${phonetic.replace(/^\/|\/$/g, '')}/` : '',
-      pos: formatPos(primary.pos || surface.pos, translation),
+      pos: formatPos(primary.pos || surface.pos, baseTranslation),
       translation,
-      isVerb: verb,
+      isVerb: verb || /(ing|ed|izes?|ises?|izing|ising)$/i.test(item.lowerWord),
       verbTense: item.verbTense,
       verbForms: verb ? formatVerbForms(primary.exchange) : undefined,
       tags,
@@ -468,5 +717,5 @@ export function extractLocalVocab(
     });
   }
 
-  return results;
+  return [...matchedResults, ...unknownResults];
 }

@@ -25,7 +25,7 @@ export function App() {
   const [activeDoc, setActiveDoc] = useState<DocumentDetail | null>(null);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [webSession, setWebSession] = useState<{ url: string; linkedDoc: DocumentDetail | null }>({
-    url: 'https://docs.ros.org/en/jazzy/Installation/Ubuntu-Install-Debs.html',
+    url: '',
     linkedDoc: null,
   });
   const [focusSentenceId, setFocusSentenceId] = useState<string | null>(null);
@@ -116,6 +116,21 @@ export function App() {
     setActiveDoc((prev) => (prev?.id === updated.id ? updated : prev));
     await refreshDocuments();
   };
+
+  /** 当书架文档被删除时，同步清理已打开的阅读状态或原网页伴读缓存网址。 */
+  const handleDocumentDeleted = useCallback((deletedId: string, deletedSourceRef?: string) => {
+    setActiveDoc((prev) => (prev?.id === deletedId ? null : prev));
+    setTab((prevTab) => (prevTab === 'reader' ? 'library' : prevTab));
+    setWebSession((prev) => {
+      const matchedDoc = prev.linkedDoc?.id === deletedId;
+      const matchedUrl =
+        Boolean(deletedSourceRef) && Boolean(prev.url) && prev.url === deletedSourceRef;
+      if (matchedDoc || matchedUrl) {
+        return { url: '', linkedDoc: null };
+      }
+      return prev;
+    });
+  }, []);
 
   const handleOpenNotesLibrary = useCallback((noteId?: string) => {
     setActiveNoteId(noteId ?? null);
@@ -271,6 +286,7 @@ export function App() {
           onOpenDocument={(id) => openDocument(id)}
           onRefreshDocuments={refreshDocuments}
           onDocumentUpdated={handleDocumentUpdated}
+          onDocumentDeleted={handleDocumentDeleted}
         />
       )}
 

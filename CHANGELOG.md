@@ -5,6 +5,13 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-11-30
+
+### Fixed
+- **Web Companion Cleanup on Delete**: Removing a document from the bookshelf now resets associated active reader and Web Companion URL states (`WebBrowserReader` shows an empty URL launcher instead of reopening deleted pages).
+- **Academic & Technical Vocabulary Extraction**: Added hyphenated compound splitting, US/UK spelling normalization, academic suffix/prefix root derivation (e.g., `Synergizing` → `synergy`, `interpretability` → `interpret`), and fallback listing for unlisted academic terms while filtering proper names/acronyms; expanded ECDICT import filters.
+- **Cross-Platform CI & Release Packaging**: Fixed multi-line test PDF layout for Linux/Windows runners and disabled implicit `electron-builder` publishing (`--publish never`) so GitHub Actions builds and uploads macOS/Windows/Linux artifacts cleanly.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

@@ -79,14 +79,16 @@ export function parseEcdictCsvRow(line: string): EcdictRow | null {
   };
 }
 
-/** 筛选保留核心考级词汇、高频常用词及形态变化关联词条。 */
+/** 筛选保留核心考级词汇、高频及学术实词与形态变化关联词条。 */
 function shouldKeepEcdictRow(row: EcdictRow): boolean {
   if (!/^[a-zA-Z][a-zA-Z'-]{0,44}$/.test(row.word)) return false;
   if (!row.translation && !row.definition) return false;
   if (row.tag) return true;
   if (row.oxford === 1 || row.collins >= 1) return true;
-  if ((row.bnc > 0 && row.bnc <= 35000) || (row.frq > 0 && row.frq <= 35000)) return true;
+  if ((row.bnc > 0 && row.bnc <= 80000) || (row.frq > 0 && row.frq <= 80000)) return true;
   if (row.exchange.includes('0:')) return true;
+  // 补充保留带中文释义的常规纯小写英文学术词汇（如 synergize、interpretability）
+  if (/^[a-z]{3,28}$/.test(row.word) && row.translation.trim().length >= 2) return true;
   return false;
 }
 
@@ -133,6 +135,9 @@ const SEED_WORDS: EcdictRow[] = [
   { word: 'reviving', phonetic: "rɪ'vaɪvɪŋ", definition: '', translation: 'v. 复兴, 恢复（revive的现在分词）', pos: 'v:100', collins: 0, oxford: 0, tag: '', bnc: 0, frq: 0, exchange: '0:revive/1:i' },
   { word: 'ecosystem', phonetic: "'iːkəʊ,sɪstəm", definition: 'all living things in an area and their environment', translation: 'n. 生态系统', pos: 'n:100', collins: 3, oxford: 0, tag: 'cet6 toefl ielts', bnc: 7100, frq: 5200, exchange: 's:ecosystems' },
   { word: 'ecosystems', phonetic: "'iːkəʊ,sɪstəmz", definition: '', translation: 'n. 生态系统（ecosystem的复数）', pos: 'n:100', collins: 0, oxford: 0, tag: '', bnc: 0, frq: 0, exchange: '0:ecosystem/1:s' },
+  { word: 'synergy', phonetic: "'sɪnədʒi", definition: 'the extra energy or effectiveness achieved by combining things', translation: 'n. 协同作用, 增效', pos: 'n:100', collins: 2, oxford: 0, tag: 'toefl ielts gre', bnc: 12000, frq: 9500, exchange: 's:synergies' },
+  { word: 'synergize', phonetic: "'sɪnədʒaɪz", definition: 'to work together to produce a combined effect', translation: 'v. 协同工作, 增效配合', pos: 'v:100', collins: 0, oxford: 0, tag: 'gre', bnc: 25000, frq: 21000, exchange: 'p:synergized/d:synergized/i:synergizing/3:synergizes' },
+  { word: 'interpret', phonetic: "ɪn'tɜːprɪt", definition: 'to explain the meaning of something', translation: 'vt. 解释, 说明, 理解', pos: 'v:100', collins: 4, oxford: 1, tag: 'gk cet4 cet6 ky toefl ielts', bnc: 2600, frq: 2500, exchange: 'p:interpreted/d:interpreted/i:interpreting/3:interprets' },
 ];
 
 /** 在单个事务中批量写入或更新词典词条。 */
