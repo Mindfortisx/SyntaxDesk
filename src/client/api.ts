@@ -12,6 +12,7 @@ import type {
   ReviewRating,
   ReviewStats,
   SentenceItem,
+  TermGlossaryItem,
   VocabFilterLevel,
   VocabItem,
 } from '../shared/types.js';
@@ -153,6 +154,39 @@ export const api = {
         body: JSON.stringify({ text }),
       }
     );
+  },
+
+  /** 单点结合原句调用 AI 查询专业词汇或缩写含义并自动写入本机术语库。 */
+  lookupTermAI(payload: { word: string; sentenceText: string; forceRefresh?: boolean }) {
+    return requestJson<{ term: TermGlossaryItem; cached: boolean }>('/api/vocab/lookup-ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 手动创建或纠偏本机专业术语词条（标记为用户覆盖，后续不被 AI 自动覆盖）。 */
+  saveGlossaryTerm(payload: {
+    termKey?: string;
+    displayTerm: string;
+    lemma?: string;
+    fullName?: string;
+    pos?: string;
+    meaning: string;
+    domain?: string;
+  }) {
+    return requestJson<{ term: TermGlossaryItem }>('/api/glossary', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 删除指定本机专业术语词条。 */
+  deleteGlossaryTerm(termKey: string) {
+    return requestJson<{ ok: boolean }>(`/api/glossary/${encodeURIComponent(termKey)}`, {
+      method: 'DELETE',
+    });
   },
 
   /** 获取用户标记为已掌握的词元列表。 */

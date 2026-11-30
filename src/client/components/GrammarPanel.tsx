@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Check,
+  ChevronDown,
+  ChevronUp,
   Languages,
   Loader2,
   NotebookPen,
@@ -52,6 +54,7 @@ interface GrammarPanelProps {
   onSpeakSentence: (sentence: SentenceItem) => void;
   onClickGrammarSentence: (sentenceId: string) => void;
   quickTranslation?: QuickTranslationState | null;
+  glossaryHints?: Array<{ term: string; fullName?: string; meaning: string }>;
   onQuoteQuickTranslation?: (sourceText: string, translatedText: string) => void;
   onSaveGrammarToNote?: (grammar: SentenceGrammar) => void;
 }
@@ -87,12 +90,24 @@ export function GrammarPanel({
   onSpeakSentence,
   onClickGrammarSentence,
   quickTranslation,
+  glossaryHints,
   onQuoteQuickTranslation,
   onSaveGrammarToNote,
 }: GrammarPanelProps) {
   const [savedQuickQuote, setSavedQuickQuote] = useState(false);
   const [savedGrammarIds, setSavedGrammarIds] = useState<Set<string>>(new Set());
+  const [showVoices, setShowVoices] = useState(false);
+  const [quickExpanded, setQuickExpanded] = useState(false);
+  const [quickCollapsedOverride, setQuickCollapsedOverride] = useState<boolean | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setQuickExpanded(false);
+    setQuickCollapsedOverride(null);
+  }, [quickTranslation?.sourceText]);
+
+  const isQuickCollapsed =
+    quickCollapsedOverride !== null ? quickCollapsedOverride : grammarItems.length > 0;
 
   useEffect(() => {
     return () => {
@@ -190,37 +205,63 @@ export function GrammarPanel({
             </div>
 
             {voices.length > 0 && (
-              <select
-                value={selectedVoiceURI}
-                onChange={(e) => onSelectVoice(e.target.value)}
-                className="w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-600 outline-none focus:border-amber-500"
-              >
-                {voices.map((v) => (
-                  <option key={v.voiceURI} value={v.voiceURI}>
-                    {v.name} ({v.lang})
-                  </option>
-                ))}
-              </select>
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowVoices((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-500 hover:text-stone-800"
+                >
+                  <span>音色选择</span>
+                  {showVoices ? (
+                    <ChevronUp className="h-3 w-3" />
+                  ) : (
+                    <ChevronDown className="h-3 w-3" />
+                  )}
+                </button>
+                {showVoices && (
+                  <select
+                    value={selectedVoiceURI}
+                    onChange={(e) => onSelectVoice(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-600 outline-none focus:border-amber-500"
+                  >
+                    {voices.map((v) => (
+                      <option key={v.voiceURI} value={v.voiceURI}>
+                        {v.name} ({v.lang})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
             )}
           </div>
         )}
       </div>
 
-      {/* Instant Non-AI Translation Card */}
+      {/* Instant Non-AI Translation Card (Height-Capped & Auto-Yields to AI Breakdown) */}
       {quickTranslation && (
-        <div className="border-b border-sky-200/80 bg-sky-50/55 px-4 py-3">
-          <div className="mb-1.5 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-950">
-              <Languages className="h-3.5 w-3.5 text-sky-700" />
-              <span>选中即时翻译（免 AI）</span>
-            </div>
-            <div className="flex items-center gap-1">
+        <div className="shrink-0 border-b border-sky-200/80 bg-sky-50/55 px-4 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setQuickCollapsedOverride(!isQuickCollapsed)}
+              className="flex min-w-0 items-center gap-1.5 text-left text-xs font-semibold text-sky-950 hover:text-sky-700"
+            >
+              <Languages className="h-3.5 w-3.5 shrink-0 text-sky-700" />
+              <span className="truncate">选中即时翻译（免 AI）</span>
+              {isQuickCollapsed ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+              ) : (
+                <ChevronUp className="h-3.5 w-3.5 shrink-0 text-sky-600" />
+              )}
+            </button>
+
+            <div className="flex shrink-0 items-center gap-1">
               {quickTranslation.engine && (
                 <span className="rounded bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-sky-800">
                   {quickTranslation.engine === 'local_dict' ? '离线词典' : quickTranslation.engine}
                 </span>
               )}
-              {quickTranslation.cached && (
+              {quickTranslation.cached && !isQuickCollapsed && (
                 <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800">
                   已缓存
                 </span>
@@ -273,31 +314,69 @@ export function GrammarPanel({
             </div>
           </div>
 
-          <p className="mb-1.5 line-clamp-2 text-[11px] leading-relaxed text-stone-500">
-            {quickTranslation.sourceText}
-          </p>
+          {!isQuickCollapsed ? (
+            <div className="mt-1.5">
+              <p className="mb-1 line-clamp-1 text-[11px] text-stone-500">
+                {quickTranslation.sourceText}
+              </p>
 
-          {quickTranslation.loading ? (
-            <div className="flex items-center gap-1.5 py-1 text-xs text-sky-800">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              正在免费翻译...
+              {quickTranslation.loading ? (
+                <div className="flex items-center gap-1.5 py-1 text-xs text-sky-800">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  正在免费翻译...
+                </div>
+              ) : quickTranslation.error ? (
+                <p className="text-xs text-rose-700">{quickTranslation.error}</p>
+              ) : (
+                <div>
+                  <div
+                    className={`thin-scroll overflow-y-auto pr-1 text-xs leading-relaxed font-medium text-stone-900 ${
+                      quickExpanded ? 'max-h-56' : 'max-h-24'
+                    }`}
+                  >
+                    {quickTranslation.translatedText}
+                  </div>
+                  {quickTranslation.translatedText.length > 72 && (
+                    <button
+                      type="button"
+                      onClick={() => setQuickExpanded((v) => !v)}
+                      className="mt-1 text-[10px] font-medium text-sky-700 hover:text-sky-900"
+                    >
+                      {quickExpanded ? '收起译文' : '展开全部译文'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {glossaryHints && glossaryHints.length > 0 && (
+                <div className="mt-1.5 rounded-lg border border-amber-200/80 bg-amber-50/85 px-2 py-1 text-[10px] leading-relaxed text-amber-950">
+                  <span className="font-semibold text-amber-800">专业术语纠偏：</span>
+                  {glossaryHints.map((h, i) => (
+                    <span key={h.term}>
+                      {i > 0 ? '；' : ''}
+                      <span className="font-semibold">{h.term}</span>
+                      {h.fullName ? ` (${h.fullName})` : ''} = {h.meaning}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
-          ) : quickTranslation.error ? (
-            <p className="text-xs text-rose-700">{quickTranslation.error}</p>
           ) : (
-            <p className="text-xs leading-relaxed font-medium text-stone-900">
-              {quickTranslation.translatedText}
-            </p>
+            !quickTranslation.loading &&
+            !quickTranslation.error && (
+              <p
+                onClick={() => setQuickCollapsedOverride(false)}
+                className="mt-1 cursor-pointer truncate text-[11px] text-sky-900/80 hover:text-sky-950"
+              >
+                {quickTranslation.translatedText}
+              </p>
+            )
           )}
-
-          <p className="mt-1.5 text-[10px] text-stone-500">
-            提示：如需主干结构拆解与语法讲解，请点击下方「AI 语法精析」。
-          </p>
         </div>
       )}
 
       {/* Grammar Analysis Header */}
-      <div className="border-b border-stone-200/80 px-4 py-3">
+      <div className="shrink-0 border-b border-stone-200/80 px-4 py-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-stone-900">语法详解与句式拆解</h2>
@@ -334,7 +413,7 @@ export function GrammarPanel({
       </div>
 
       {/* Grammar Cards */}
-      <div className="thin-scroll flex-1 space-y-3 overflow-y-auto p-3">
+      <div className="thin-scroll min-h-36 flex-1 space-y-3 overflow-y-auto p-3">
         {errorMsg && (
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
             <p className="font-medium">{errorMsg}</p>

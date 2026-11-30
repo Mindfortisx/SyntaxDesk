@@ -27,6 +27,7 @@ import { formatShortcutDisplay } from '../../shared/shortcuts.js';
 import { api } from '../api.js';
 import { useQuickTranslation } from '../hooks/useQuickTranslation.js';
 import { useSpeech } from '../hooks/useSpeech.js';
+import { applyGlossaryTermToWords, extractGlossaryHintsForText } from '../utils/glossary.js';
 import { formatGrammarNoteSnippet, formatQuoteSnippet } from '../utils/markdown.js';
 import { ArticlePane, type TextSelectionPayload } from './ArticlePane.js';
 import { EditDocumentModal } from './EditDocumentModal.js';
@@ -152,6 +153,7 @@ export function ReaderView({
 
   const [words, setWords] = useState<VocabItem[]>([]);
   const [vocabLoading, setVocabLoading] = useState(false);
+  const [lookingUpWordKey, setLookingUpWordKey] = useState<string | null>(null);
   const [aiWordsByWord, setAiWordsByWord] = useState<Map<string, VocabItem>>(new Map());
 
   const [grammarMap, setGrammarMap] = useState<Map<string, SentenceGrammar>>(new Map());
@@ -181,6 +183,10 @@ export function ReaderView({
 
   const speech = useSpeech({ settings });
   const quickTranslation = useQuickTranslation(selection?.text || activeSentence?.text || null);
+  const glossaryHints = useMemo(
+    () => extractGlossaryHintsForText(words, quickTranslation?.sourceText),
+    [words, quickTranslation?.sourceText]
+  );
 
   useEffect(() => {
     setFilterLevel(settings.defaultVocabFilter);
@@ -663,6 +669,42 @@ export function ReaderView({
     }
   };
 
+  /** 单点结合原句调用 AI 查询未收录词或专业缩写的学科含义并沉淀至本机术语库。 */
+  const handleLookupWordAI = async (word: VocabItem) => {
+    const cardKey = `${word.lemma}-${word.word}`;
+    setLookingUpWordKey(cardKey);
+    setGrammarError(null);
+    try {
+      const { term } = await api.lookupTermAI({
+        word: word.word,
+        sentenceText: word.exampleSentence,
+      });
+      setWords((prev) => applyGlossaryTermToWords(prev, word, term));
+      setHighlightedWord(word.word);
+    } catch (err) {
+      setGrammarError(err instanceof Error ? err.message : 'AI 查词失败');
+    } finally {
+      setLookingUpWordKey(null);
+    }
+  };
+
+  /** 手动编辑并保存专业词汇的精准学科释义至本机术语库，永久防误读。 */
+  const handleSaveGlossaryTerm = async (
+    word: VocabItem,
+    payload: { fullName: string; meaning: string; domain: string }
+  ) => {
+    const { term } = await api.saveGlossaryTerm({
+      termKey: word.lemma || word.word,
+      displayTerm: word.word,
+      lemma: word.lemma,
+      fullName: payload.fullName,
+      pos: word.pos,
+      meaning: payload.meaning,
+      domain: payload.domain,
+    });
+    setWords((prev) => applyGlossaryTermToWords(prev, word, term));
+  };
+
   /** 收藏句子主干、语法点或固定短语到复习中心。 */
   const handleBookmarkGrammar = async (item: {
     keyText: string;
@@ -1008,6 +1050,9 @@ export function ReaderView({
             onSpeakWord={(w) => speech.speakSingleText(w)}
             onBookmarkWord={handleBookmarkWord}
             onMarkMastered={handleMarkMastered}
+            onLookupWordAI={handleLookupWordAI}
+            onSaveGlossaryTerm={handleSaveGlossaryTerm}
+            lookingUpWordKey={lookingUpWordKey}
           />
         </div>
 
@@ -1086,6 +1131,7 @@ export function ReaderView({
             onStopSpeech={speech.stop}
             onSpeakSentence={(s) => speech.speakSentences([s], 0)}
             quickTranslation={quickTranslation}
+            glossaryHints={glossaryHints}
             onQuoteQuickTranslation={handleQuoteQuickTranslation}
             onSaveGrammarToNote={handleSaveGrammarToNote}
             onClickGrammarSentence={(sid) => {

@@ -21,6 +21,7 @@ import {
   deleteBookmark,
   deleteDocument,
   deleteNote,
+  deleteTermGlossary,
   findDocumentNote,
   getDb,
   getDictStats,
@@ -38,6 +39,7 @@ import {
   updateDocument,
   updateDocumentProgress,
   updateNote,
+  upsertTermGlossary,
 } from './db.js';
 import { importEcdictFromRemote, seedCoreWordsIfEmpty } from './services/dictImport.js';
 import {
@@ -52,7 +54,11 @@ import {
   parseEpubBuffer,
   parsePdfBuffer,
 } from './services/docParsers.js';
-import { runDeepAnalysis, testLLMConnection } from './services/llm.js';
+import {
+  lookupAcademicTermWithAI,
+  runDeepAnalysis,
+  testLLMConnection,
+} from './services/llm.js';
 import {
   exportBookmarksAsAnkiTsv,
   exportBookmarksAsMarkdown,
@@ -443,6 +449,69 @@ export function createApp(customDb?: DatabaseSync, options?: { staticDir?: strin
       const message = err instanceof Error ? err.message : '免费翻译失败';
       return c.json({ error: message }, 400);
     }
+  });
+
+  app.post('/api/vocab/lookup-ai', async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        word?: string;
+        sentenceText?: string;
+        forceRefresh?: boolean;
+      };
+      if (!body.word?.trim()) {
+        return c.json({ error: '缺少待解析词汇' }, 400);
+      }
+      const settings = getSettings(db);
+      const result = await lookupAcademicTermWithAI(db, settings, {
+        word: body.word,
+        sentenceText: body.sentenceText ?? '',
+        forceRefresh: Boolean(body.forceRefresh),
+      });
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI 查词失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.put('/api/glossary', async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        termKey?: string;
+        displayTerm?: string;
+        lemma?: string;
+        fullName?: string;
+        pos?: string;
+        meaning?: string;
+        domain?: string;
+      };
+      if (!body.displayTerm?.trim() || !body.meaning?.trim()) {
+        return c.json({ error: '术语名称和专业释义不能为空' }, 400);
+      }
+      const term = upsertTermGlossary(
+        db,
+        {
+          termKey: body.termKey,
+          displayTerm: body.displayTerm,
+          lemma: body.lemma,
+          fullName: body.fullName,
+          pos: body.pos,
+          meaning: body.meaning,
+          domain: body.domain,
+          source: 'user',
+        },
+        { preserveUserOverride: false }
+      );
+      return c.json({ term });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '保存术语失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.delete('/api/glossary/:termKey', (c) => {
+    const ok = deleteTermGlossary(db, decodeURIComponent(c.req.param('termKey')));
+    return c.json({ ok });
   });
 
   app.get('/api/mastered', (c) => {

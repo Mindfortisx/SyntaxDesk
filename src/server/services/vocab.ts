@@ -1,6 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { SentenceItem, VocabFilterLevel, VocabItem } from '../../shared/types.js';
-import { getBookmarkedWordSet, getMasteredSet } from '../db.js';
+import type {
+  SentenceItem,
+  TermGlossaryItem,
+  VocabFilterLevel,
+  VocabItem,
+} from '../../shared/types.js';
+import {
+  getBookmarkedWordSet,
+  getMasteredSet,
+  getTermGlossaryMap,
+  normalizeTermKey,
+} from '../db.js';
 import { seedCoreWordsIfEmpty } from './dictImport.js';
 
 interface DictRow {
@@ -268,6 +278,15 @@ const UNKNOWN_NOISE_WORDS = new Set([
   'bibtex', 'github', 'email', 'localhost', 'utf8', 'mailto',
 ]);
 
+const UNKNOWN_ACRONYM_NOISE = new Set([
+  'OK', 'AM', 'PM', 'US', 'UK', 'EU', 'UN', 'TV', 'ID', 'IP', 'URL', 'URI',
+  'HTTP', 'HTTPS', 'HTML', 'XML', 'CSS', 'JSON', 'YAML', 'TOML', 'PDF',
+  'PNG', 'JPG', 'JPEG', 'GIF', 'SVG', 'UTF', 'FAQ', 'README', 'MIT', 'BSD',
+  'GNU', 'AGPL', 'GPL', 'ETC', 'FIG', 'FIGS', 'EQ', 'EQS', 'SEC', 'TAB',
+  'VOL', 'NO', 'VS', 'IE', 'EG', 'AL', 'II', 'III', 'IV', 'VI', 'VII',
+  'VIII', 'IX', 'XI', 'XII',
+]);
+
 const ACADEMIC_SUFFIX_RE =
   /(ing|ed|ize|ise|izes|ises|ized|ised|izing|ising|ization|isation|ity|ability|ibility|ment|ness|tion|sion|ous|ive|able|ible|ful|less|ly)$/i;
 
@@ -419,12 +438,26 @@ function guessAcademicRootCandidates(wordLower: string): string[] {
   return Array.from(roots);
 }
 
-/** 判断本地词典与词根回退均未命中的词是否为有学习价值的学术/技术生词（过滤人名/专名缩写/HTML噪声）。 */
+/** 判断词元是否为有价值的学术缩写（含复数如 LLMs）或驼峰/混合大小写技术术语（如 HotpotQA/LayerNorm）。 */
+function isAcademicAcronymOrCompound(rawToken: string): boolean {
+  if (/^[A-Z]{2,8}s?$/.test(rawToken)) {
+    const baseUpper = rawToken.endsWith('s') ? rawToken.slice(0, -1) : rawToken;
+    return !UNKNOWN_ACRONYM_NOISE.has(baseUpper);
+  }
+  if (/^[A-Z][a-zA-Z0-9]*[A-Z][a-zA-Z0-9]*s?$/.test(rawToken)) {
+    return rawToken.length >= 3;
+  }
+  if (/^[a-z]+[A-Z][a-zA-Z0-9]*$/.test(rawToken)) {
+    return rawToken.length >= 4;
+  }
+  return false;
+}
+
+/** 判断本地词典与词根回退均未命中的词是否为有学习价值的学术/技术生词（保留专业缩写与驼峰术语，过滤普通人名与噪声）。 */
 function shouldKeepUnknownAcademicWord(rawToken: string, lower: string): boolean {
+  if (isAcademicAcronymOrCompound(rawToken)) return true;
   if (lower.length < 5) return false;
   if (FUNCTION_STOP_WORDS.has(lower) || UNKNOWN_NOISE_WORDS.has(lower)) return false;
-  if (/^[A-Z]{2,}s?$/.test(rawToken)) return false;
-  if (/[a-z][A-Z]/.test(rawToken)) return false;
   const startsUpper = /^[A-Z]/.test(rawToken);
   if (startsUpper && !ACADEMIC_SUFFIX_RE.test(lower)) return false;
   return !startsUpper || (ACADEMIC_SUFFIX_RE.test(lower) && lower.length >= 6);
@@ -459,6 +492,32 @@ export function extractLocalVocab(
 
   const masteredSet = getMasteredSet(db);
   const bookmarkedSet = getBookmarkedWordSet(db);
+  const glossaryMap = getTermGlossaryMap(db);
+
+  // 收集含空格或连字符的多词术语用于全句扫描（按长度降序优先匹配更具体术语）
+  const multiWordTerms: TermGlossaryItem[] = [];
+  const seenGlossaryKeys = new Set<string>();
+  for (const item of glossaryMap.values()) {
+    if (seenGlossaryKeys.has(item.termKey)) continue;
+    seenGlossaryKeys.add(item.termKey);
+    if (item.displayTerm.includes(' ') || item.displayTerm.includes('-')) {
+      multiWordTerms.push(item);
+    }
+  }
+  multiWordTerms.sort((a, b) => b.displayTerm.length - a.displayTerm.length);
+
+  /** 按归一化键、原文小写及缩写单数变体检索本机术语库。 */
+  const lookupGlossary = (rawToken: string): TermGlossaryItem | null => {
+    const k1 = normalizeTermKey(rawToken);
+    if (glossaryMap.has(k1)) return glossaryMap.get(k1)!;
+    const k2 = rawToken.trim().toLowerCase();
+    if (glossaryMap.has(k2)) return glossaryMap.get(k2)!;
+    if (rawToken.includes('-')) {
+      const k3 = rawToken.replace(/-/g, ' ').toLowerCase();
+      if (glossaryMap.has(k3)) return glossaryMap.get(k3)!;
+    }
+    return null;
+  };
 
   const queryStmt = db.prepare(
     `SELECT word, phonetic, definition, translation, pos, collins, oxford, tag, bnc, frq, exchange
@@ -481,8 +540,10 @@ export function extractLocalVocab(
     lemma: string;
     wordEntry: DictRow | null;
     lemmaEntry: DictRow | null;
+    glossaryEntry?: TermGlossaryItem;
     derivedFromRoot?: string;
     isUnknownFallback?: boolean;
+    isAcronymFallback?: boolean;
     count: number;
     sentenceIds: string[];
     exampleSentence: string;
@@ -531,10 +592,45 @@ export function extractLocalVocab(
     return { wordEntry: null, lemma: lower, lemmaEntry: null };
   };
 
-  /** 将单个合规英文词元归并入聚合结果表。 */
+  const aggMap = new Map<string, OccurrenceAgg>();
+
+  /** 将单个合规英文词元归并入聚合结果表（优先命中本机专业术语库防误读）。 */
   const processToken = (rawToken: string, sent: SentenceItem, allowHyphenSplit: boolean) => {
     if (!/^[A-Za-z][A-Za-z'-]{1,40}$/.test(rawToken)) return;
     const lower = rawToken.toLowerCase();
+
+    const glossaryHit = lookupGlossary(rawToken);
+    if (glossaryHit) {
+      const isMastered =
+        masteredSet.has(glossaryHit.lemma) ||
+        masteredSet.has(glossaryHit.termKey) ||
+        masteredSet.has(lower);
+      if (!includeMastered && isMastered) return;
+
+      const resolvedDict = resolveToken(lower);
+      const key = `glossary::${glossaryHit.termKey}`;
+      const existing = aggMap.get(key);
+      if (existing) {
+        if (!existing.sentenceIds.includes(sent.id)) {
+          existing.sentenceIds.push(sent.id);
+          existing.count += 1;
+        }
+      } else {
+        aggMap.set(key, {
+          displayWord: rawToken,
+          lowerWord: lower,
+          lemma: glossaryHit.lemma || glossaryHit.termKey,
+          wordEntry: resolvedDict.wordEntry,
+          lemmaEntry: resolvedDict.lemmaEntry,
+          glossaryEntry: glossaryHit,
+          count: 1,
+          sentenceIds: [sent.id],
+          exampleSentence: sent.text,
+          exampleSentenceId: sent.id,
+        });
+      }
+      return;
+    }
 
     const resolved = resolveToken(lower);
     if (!resolved.lemmaEntry && allowHyphenSplit && rawToken.includes('-')) {
@@ -610,10 +706,11 @@ export function extractLocalVocab(
       return;
     }
 
-    // 本地词典及词根均未命中时，仅保留高价值学术/技术新词，避免漏词
+    // 本地词典及词根均未命中时，保留高价值学术缩写、驼峰专名与派生学术新词
     if (!shouldKeepUnknownAcademicWord(rawToken, lower)) return;
     if (!includeMastered && masteredSet.has(lower)) return;
 
+    const isAcronym = isAcademicAcronymOrCompound(rawToken);
     const key = `${lower}::${lower}`;
     const existing = aggMap.get(key);
     if (existing) {
@@ -621,7 +718,7 @@ export function extractLocalVocab(
       if (!existing.sentenceIds.includes(sent.id)) {
         existing.sentenceIds.push(sent.id);
       }
-      if (/^[a-z]/.test(rawToken)) {
+      if (/^[a-z]/.test(rawToken) && !isAcronym) {
         existing.displayWord = rawToken;
       }
       return;
@@ -634,6 +731,7 @@ export function extractLocalVocab(
       wordEntry: null,
       lemmaEntry: null,
       isUnknownFallback: true,
+      isAcronymFallback: isAcronym,
       count: 1,
       sentenceIds: [sent.id],
       exampleSentence: sent.text,
@@ -641,30 +739,99 @@ export function extractLocalVocab(
     });
   };
 
-  const aggMap = new Map<string, OccurrenceAgg>();
-
   for (const sent of sentences) {
+    // 先扫描多词/连字符专业术语（如 ablation study、inductive bias），避免拆分丢失学科专指义
+    for (const term of multiWordTerms) {
+      const escaped = term.displayTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`\\b${escaped}\\b`, 'i');
+      const match = re.exec(sent.text);
+      if (!match) continue;
+      const isMastered = masteredSet.has(term.lemma) || masteredSet.has(term.termKey);
+      if (!includeMastered && isMastered) continue;
+
+      const key = `glossary::${term.termKey}`;
+      const existing = aggMap.get(key);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.sentenceIds.includes(sent.id)) {
+          existing.sentenceIds.push(sent.id);
+        }
+      } else {
+        aggMap.set(key, {
+          displayWord: match[0],
+          lowerWord: term.termKey,
+          lemma: term.lemma || term.termKey,
+          wordEntry: null,
+          lemmaEntry: null,
+          glossaryEntry: term,
+          count: 1,
+          sentenceIds: [sent.id],
+          exampleSentence: sent.text,
+          exampleSentenceId: sent.id,
+        });
+      }
+    }
+
     for (const seg of wordSegmenter.segment(sent.text)) {
       if (!seg.isWordLike) continue;
       processToken(seg.segment, sent, true);
     }
   }
 
-  const matchedResults: VocabItem[] = [];
-  const unknownResults: VocabItem[] = [];
+  const results: VocabItem[] = [];
 
   for (const item of aggMap.values()) {
+    if (item.glossaryEntry) {
+      const g = item.glossaryEntry;
+      const dictSurface = item.wordEntry ?? item.lemmaEntry;
+      const dictRef = dictSurface?.translation?.trim() ?? '';
+      const phonetic = dictSurface?.phonetic
+        ? `/${dictSurface.phonetic.replace(/^\/|\/$/g, '')}/`
+        : '';
+
+      results.push({
+        word: item.displayWord,
+        lemma: item.lemma,
+        phonetic,
+        pos: g.pos || (dictSurface ? formatPos(dictSurface.pos, dictRef) : '术语'),
+        fullName: g.fullName || undefined,
+        domain: g.domain || undefined,
+        translation: dictRef,
+        contextMeaning: g.meaning,
+        isVerb: false,
+        tags: [],
+        difficultyLabel: g.domain ? `术语 · ${g.domain}` : '学科术语',
+        count: item.count,
+        sentenceIds: item.sentenceIds,
+        exampleSentence: item.exampleSentence,
+        exampleSentenceId: item.exampleSentenceId,
+        isMastered:
+          masteredSet.has(item.lemma) ||
+          masteredSet.has(g.termKey) ||
+          masteredSet.has(item.lowerWord),
+        isBookmarked:
+          bookmarkedSet.has(item.lemma) ||
+          bookmarkedSet.has(g.termKey) ||
+          bookmarkedSet.has(item.lowerWord),
+        source: 'glossary',
+      });
+      continue;
+    }
+
     if (item.isUnknownFallback) {
-      const looksLikeVerb = /(ing|ed|izes?|ises?|izing|ising)$/i.test(item.lowerWord);
-      unknownResults.push({
+      const looksLikeVerb =
+        !item.isAcronymFallback && /(ing|ed|izes?|ises?|izing|ising)$/i.test(item.lowerWord);
+      results.push({
         word: item.displayWord,
         lemma: item.lemma,
         phonetic: '',
-        pos: looksLikeVerb ? 'v./分词' : '',
-        translation: '本地词典暂未收录；点击右侧「AI 语法精析」可结合上下文解析词义，或前往设置同步完整词库。',
+        pos: item.isAcronymFallback ? '术语/缩写' : looksLikeVerb ? 'v./分词' : '',
+        translation: item.isAcronymFallback
+          ? '学术缩写或专有术语，本地词典暂未收录；点击「AI 查专业义」可结合当前句解析并自动存入本机术语库。'
+          : '本地词典暂未收录；点击「AI 查专业义」或右侧「AI 语法精析」可结合上下文解析词义。',
         isVerb: looksLikeVerb,
         tags: [],
-        difficultyLabel: '未收录',
+        difficultyLabel: item.isAcronymFallback ? '专业术语' : '未收录',
         count: item.count,
         sentenceIds: item.sentenceIds,
         exampleSentence: item.exampleSentence,
@@ -696,7 +863,7 @@ export function extractLocalVocab(
       ? `〔词根 ${item.derivedFromRoot}〕${baseTranslation}`
       : baseTranslation;
 
-    matchedResults.push({
+    results.push({
       word: item.displayWord,
       lemma: item.lemma,
       phonetic: phonetic ? `/${phonetic.replace(/^\/|\/$/g, '')}/` : '',
@@ -717,5 +884,5 @@ export function extractLocalVocab(
     });
   }
 
-  return [...matchedResults, ...unknownResults];
+  return results;
 }

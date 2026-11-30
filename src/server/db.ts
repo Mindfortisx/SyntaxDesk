@@ -16,6 +16,7 @@ import type {
   NoteCreateInput,
   NoteItem,
   NoteUpdateInput,
+  TermGlossaryItem,
 } from '../shared/types.js';
 import { countEnglishWords, countSentences, parsePlainTextToBlocks } from './services/ingest.js';
 
@@ -164,6 +165,20 @@ export function createDatabase(dbPath: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_notes_doc ON notes(document_id);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at);
+
+    CREATE TABLE IF NOT EXISTS term_glossary (
+      term_key TEXT PRIMARY KEY,
+      display_term TEXT NOT NULL,
+      lemma TEXT NOT NULL DEFAULT '',
+      full_name TEXT NOT NULL DEFAULT '',
+      pos TEXT NOT NULL DEFAULT '',
+      meaning TEXT NOT NULL,
+      domain TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'ai',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_term_glossary_lemma ON term_glossary(lemma);
   `);
 
   const docColumns = db.prepare('PRAGMA table_info(documents)').all() as Array<{ name: string }>;
@@ -190,6 +205,7 @@ export function createDatabase(dbPath: string): DatabaseSync {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_bookmarks_next_review ON bookmarks(srs_next_review_at)`);
 
   seedInitialData(db);
+  seedDefaultAcademicGlossary(db);
   return db;
 }
 
@@ -834,6 +850,173 @@ export function updateNote(db: DatabaseSync, id: string, input: NoteUpdateInput)
 /** 按 ID 删除笔记记录。 */
 export function deleteNote(db: DatabaseSync, id: string): boolean {
   const res = db.prepare('DELETE FROM notes WHERE id = ?').run(id);
+  return res.changes > 0;
+}
+
+const DEFAULT_GLOSSARY_SEEDS: Array<{
+  displayTerm: string;
+  lemma: string;
+  fullName: string;
+  pos: string;
+  meaning: string;
+  domain: string;
+}> = [
+  { displayTerm: 'LLM', lemma: 'llm', fullName: 'Large Language Model', pos: 'n.', meaning: '大型语言模型（基于深度学习的大规模自然语言处理模型）', domain: 'AI / NLP' },
+  { displayTerm: 'VLM', lemma: 'vlm', fullName: 'Vision-Language Model', pos: 'n.', meaning: '视觉-语言多模态模型', domain: 'AI / 多模态' },
+  { displayTerm: 'NLP', lemma: 'nlp', fullName: 'Natural Language Processing', pos: 'n.', meaning: '自然语言处理', domain: 'AI / NLP' },
+  { displayTerm: 'CoT', lemma: 'cot', fullName: 'Chain-of-Thought', pos: 'n.', meaning: '思维链（引导模型分步输出推理过程的提示方法）', domain: 'AI / 推理' },
+  { displayTerm: 'RLHF', lemma: 'rlhf', fullName: 'Reinforcement Learning from Human Feedback', pos: 'n.', meaning: '基于人类反馈的强化学习（大模型对齐微调方法）', domain: 'AI / 对齐' },
+  { displayTerm: 'RAG', lemma: 'rag', fullName: 'Retrieval-Augmented Generation', pos: 'n.', meaning: '检索增强生成（结合外部知识检索提高生成准确性）', domain: 'AI / NLP' },
+  { displayTerm: 'SFT', lemma: 'sft', fullName: 'Supervised Fine-Tuning', pos: 'n.', meaning: '有监督微调', domain: 'AI / 训练' },
+  { displayTerm: 'DPO', lemma: 'dpo', fullName: 'Direct Preference Optimization', pos: 'n.', meaning: '直接偏好优化（无需奖励模型的偏好对齐训练方法）', domain: 'AI / 对齐' },
+  { displayTerm: 'MoE', lemma: 'moe', fullName: 'Mixture of Experts', pos: 'n.', meaning: '混合专家模型架构（按输入动态路由激活部分参数）', domain: 'AI / 架构' },
+  { displayTerm: 'LoRA', lemma: 'lora', fullName: 'Low-Rank Adaptation', pos: 'n.', meaning: '低秩自适应微调（参数高效微调技术）', domain: 'AI / 微调' },
+  { displayTerm: 'MCTS', lemma: 'mcts', fullName: 'Monte Carlo Tree Search', pos: 'n.', meaning: '蒙特卡洛树搜索（启发式决策树搜索算法）', domain: '算法 / 搜索' },
+  { displayTerm: 'ReAct', lemma: 'react', fullName: 'Reasoning and Acting', pos: 'n.', meaning: '推理与行动协同框架（交替生成推理轨迹与环境动作）', domain: 'AI Agent' },
+  { displayTerm: 'RoPE', lemma: 'rope', fullName: 'Rotary Position Embedding', pos: 'n.', meaning: '旋转位置编码（Transformer 相对位置编码机制）', domain: 'AI / 架构' },
+  { displayTerm: 'SGD', lemma: 'sgd', fullName: 'Stochastic Gradient Descent', pos: 'n.', meaning: '随机梯度下降（神经网络常用优化算法）', domain: '机器学习' },
+  { displayTerm: 'GAN', lemma: 'gan', fullName: 'Generative Adversarial Network', pos: 'n.', meaning: '生成对抗网络', domain: '深度学习' },
+  { displayTerm: 'VAE', lemma: 'vae', fullName: 'Variational Autoencoder', pos: 'n.', meaning: '变分自编码器', domain: '深度学习' },
+  { displayTerm: 'BLEU', lemma: 'bleu', fullName: 'Bilingual Evaluation Understudy', pos: 'n.', meaning: '机器翻译与文本生成 n-gram 匹配评测指标', domain: 'NLP 评测' },
+  { displayTerm: 'ROUGE', lemma: 'rouge', fullName: 'Recall-Oriented Understudy for Gisting Evaluation', pos: 'n.', meaning: '面向召回率的自动文摘评测指标', domain: 'NLP 评测' },
+  { displayTerm: 'ablation study', lemma: 'ablation study', fullName: 'Ablation Study', pos: 'n.', meaning: '消融实验（通过移除或替换某模块验证其贡献的对照实验）', domain: '科研方法' },
+  { displayTerm: 'inductive bias', lemma: 'inductive bias', fullName: 'Inductive Bias', pos: 'n.', meaning: '归纳偏置（模型结构中对假设空间的先验偏好）', domain: '机器学习' },
+];
+
+/** 归一化术语查询键：去首尾空白、折叠多余空格并转为小写；全大写缩写复数按单数归并。 */
+export function normalizeTermKey(term: string): string {
+  const collapsed = term.replace(/\s+/g, ' ').trim();
+  if (/^[A-Z]{2,8}s$/.test(collapsed)) {
+    return collapsed.slice(0, -1).toLowerCase();
+  }
+  return collapsed.toLowerCase();
+}
+
+/** 将数据库行转换为标准术语词条对象。 */
+function rowToTermGlossaryItem(row: Record<string, unknown>): TermGlossaryItem {
+  const src = String(row.source ?? 'ai');
+  return {
+    termKey: String(row.term_key),
+    displayTerm: String(row.display_term),
+    lemma: String(row.lemma ?? ''),
+    fullName: String(row.full_name ?? ''),
+    pos: String(row.pos ?? ''),
+    meaning: String(row.meaning),
+    domain: String(row.domain ?? ''),
+    source: src === 'user' || src === 'seed' ? src : 'ai',
+    updatedAt: String(row.updated_at),
+  };
+}
+
+/** 仅在尚未初始化过种子标记时写入高频学术/技术缩写初始术语，避免用户删除后复原。 */
+function seedDefaultAcademicGlossary(db: DatabaseSync) {
+  const seeded = db.prepare(`SELECT value_json FROM settings WHERE key = 'glossary_seeded'`).get();
+  if (seeded) return;
+
+  const now = new Date().toISOString();
+  const insertStmt = db.prepare(
+    `INSERT OR IGNORE INTO term_glossary (
+      term_key, display_term, lemma, full_name, pos, meaning, domain, source, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'seed', ?, ?)`
+  );
+  for (const item of DEFAULT_GLOSSARY_SEEDS) {
+    const key = normalizeTermKey(item.displayTerm);
+    insertStmt.run(
+      key,
+      item.displayTerm,
+      item.lemma,
+      item.fullName,
+      item.pos,
+      item.meaning,
+      item.domain,
+      now,
+      now
+    );
+  }
+  db.prepare(`INSERT OR REPLACE INTO settings (key, value_json) VALUES ('glossary_seeded', '"1"')`).run();
+}
+
+/** 获取全部本机术语库索引表（同时以 termKey 和小写 lemma 建索引）。 */
+export function getTermGlossaryMap(db: DatabaseSync): Map<string, TermGlossaryItem> {
+  const rows = db.prepare(`SELECT * FROM term_glossary`).all() as Array<Record<string, unknown>>;
+  const map = new Map<string, TermGlossaryItem>();
+  for (const row of rows) {
+    const item = rowToTermGlossaryItem(row);
+    map.set(item.termKey, item);
+    if (item.lemma) {
+      const lemmaKey = item.lemma.toLowerCase();
+      if (!map.has(lemmaKey)) {
+        map.set(lemmaKey, item);
+      }
+    }
+  }
+  return map;
+}
+
+/** 写入或更新本机专业术语词条；当 preserveUserOverride 为 true 时不覆盖用户手动纠偏记录。 */
+export function upsertTermGlossary(
+  db: DatabaseSync,
+  input: {
+    termKey?: string;
+    displayTerm: string;
+    lemma?: string;
+    fullName?: string;
+    pos?: string;
+    meaning: string;
+    domain?: string;
+    source?: 'ai' | 'user' | 'seed';
+  },
+  options?: { preserveUserOverride?: boolean }
+): TermGlossaryItem {
+  const displayTerm = input.displayTerm.replace(/\s+/g, ' ').trim();
+  const termKey = normalizeTermKey(input.termKey || input.lemma || displayTerm);
+  if (!termKey || !input.meaning.trim()) {
+    throw new Error('术语名称与释义不能为空');
+  }
+
+  const existingRow = db
+    .prepare('SELECT * FROM term_glossary WHERE term_key = ?')
+    .get(termKey) as Record<string, unknown> | undefined;
+
+  if (existingRow && options?.preserveUserOverride && String(existingRow.source) === 'user') {
+    return rowToTermGlossaryItem(existingRow);
+  }
+
+  const now = new Date().toISOString();
+  const lemma = (input.lemma?.trim() || termKey).toLowerCase();
+  const fullName = input.fullName?.trim() ?? '';
+  const pos = input.pos?.trim() ?? '';
+  const meaning = input.meaning.trim();
+  const domain = input.domain?.trim() ?? '';
+  const source = input.source ?? 'ai';
+  const createdAt = existingRow ? String(existingRow.created_at) : now;
+
+  db.prepare(
+    `INSERT INTO term_glossary (
+      term_key, display_term, lemma, full_name, pos, meaning, domain, source, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(term_key) DO UPDATE SET
+      display_term = excluded.display_term,
+      lemma = excluded.lemma,
+      full_name = CASE WHEN excluded.full_name != '' THEN excluded.full_name ELSE term_glossary.full_name END,
+      pos = CASE WHEN excluded.pos != '' THEN excluded.pos ELSE term_glossary.pos END,
+      meaning = excluded.meaning,
+      domain = CASE WHEN excluded.domain != '' THEN excluded.domain ELSE term_glossary.domain END,
+      source = excluded.source,
+      updated_at = excluded.updated_at`
+  ).run(termKey, displayTerm, lemma, fullName, pos, meaning, domain, source, createdAt, now);
+
+  const saved = db.prepare('SELECT * FROM term_glossary WHERE term_key = ?').get(termKey) as Record<
+    string,
+    unknown
+  >;
+  return rowToTermGlossaryItem(saved);
+}
+
+/** 从本机术语库中删除指定词条。 */
+export function deleteTermGlossary(db: DatabaseSync, termKey: string): boolean {
+  const normalized = normalizeTermKey(termKey);
+  const res = db.prepare('DELETE FROM term_glossary WHERE term_key = ? OR lemma = ?').run(normalized, normalized);
   return res.changes > 0;
 }
 

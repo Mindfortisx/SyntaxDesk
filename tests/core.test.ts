@@ -25,7 +25,12 @@ import {
   updateBookmarkNote,
   updateDocument,
   updateDocumentProgress,
+  upsertTermGlossary,
 } from '../src/server/db.js';
+import {
+  applyGlossaryTermToWords,
+  extractGlossaryHintsForText,
+} from '../src/client/utils/glossary.js';
 import {
   getDataDir,
   getDefaultDbPath,
@@ -1264,9 +1269,117 @@ test('Academic vocab matching handles derived roots (Synergizing/interpretabilit
   assert.ok(agenticizing, 'unlisted academic term agenticizing should be preserved as fallback item');
   assert.equal(agenticizing.difficultyLabel, '未收录');
 
-  assert.equal(byLower.has('hotpotqa'), false, 'camelCase proper noun HotpotQA should be filtered');
-  assert.equal(byLower.has('shunyu'), false, 'person name Shunyu should be filtered');
-  assert.equal(byLower.has('llms'), false, 'all-caps acronym LLMs should be filtered');
+  const hotpot = byLower.get('hotpotqa');
+  assert.ok(hotpot, 'camelCase technical term HotpotQA should be preserved as technical term');
+  assert.equal(hotpot.difficultyLabel, '专业术语');
+
+  const llms = byLower.get('llms');
+  assert.ok(llms, 'academic acronym LLMs should hit term glossary instead of being dropped');
+  assert.equal(llms.source, 'glossary');
+  assert.equal(llms.fullName, 'Large Language Model');
+  assert.ok(llms.contextMeaning?.includes('大型语言模型'));
+
+  assert.equal(byLower.has('shunyu'), false, 'person name Shunyu should still be filtered');
+
+  db.close();
+});
+
+test('Term glossary overrides misleading generic dict meaning (LLMs != 法学硕士), supports multi-word terms & user override protection', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+
+  // 1) 在通用词典里故意写入误导性的“法学硕士”，验证即使处于最严 hide_cet6 过滤，LLMs 仍优先命中专业术语库
+  db.prepare(
+    `INSERT OR REPLACE INTO dictionary (word, phonetic, definition, translation, pos, collins, oxford, tag, bnc, frq, exchange)
+     VALUES (?, '', '', ?, 'n:100', 1, 0, 'zk', 500, 500, '')`
+  ).run('llm', 'n. 法学硕士（Master of Laws）');
+
+  const items = extractLocalVocab(
+    db,
+    [
+      {
+        id: 's-llm',
+        blockId: 'b-llm',
+        text: 'Recent LLMs benefit from careful ablation study and inductive bias.',
+      },
+    ],
+    'hide_cet6'
+  );
+  const byLower = new Map(items.map((w) => [w.word.toLowerCase(), w]));
+
+  const llms = byLower.get('llms');
+  assert.ok(llms, 'LLMs should remain visible even under hide_cet6');
+  assert.equal(llms.source, 'glossary');
+  assert.ok(llms.contextMeaning?.includes('大型语言模型'));
+  assert.ok(llms.translation.includes('法学硕士'), 'generic dictionary meaning stays only as secondary reference');
+
+  assert.ok(byLower.has('ablation study'), 'multi-word glossary term ablation study should be detected');
+  assert.ok(byLower.has('inductive bias'), 'multi-word glossary term inductive bias should be detected');
+
+  // 验证前端提示提取和状态融合辅助函数
+  const hints = extractGlossaryHintsForText(items, 'Recent LLMs benefit from careful ablation study.');
+  assert.ok(hints.some((h) => h.term.toLowerCase() === 'llms' && h.meaning.includes('大型语言模型')));
+
+  // 2) 通过 PUT /api/glossary 手动录入用户术语，并在本地分析中离线生效
+  const putResp = await app.request('/api/glossary', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      displayTerm: 'KV Cache',
+      fullName: 'Key-Value Cache',
+      pos: '术语',
+      meaning: '大模型自回归推理中的键值注意力缓存机制',
+      domain: 'AI 推理',
+    }),
+  });
+  assert.equal(putResp.status, 200);
+  const putJson = (await putResp.json()) as {
+    term: { termKey: string; source: string; meaning: string; fullName: string; domain: string; lemma: string; displayTerm: string; pos: string; updatedAt: string };
+  };
+  assert.equal(putJson.term.source, 'user');
+
+  // 测试 AI 自动沉淀不得覆盖用户的 source='user' 纠偏记录
+  const preserved = upsertTermGlossary(
+    db,
+    {
+      displayTerm: 'KV Cache',
+      meaning: 'AI 猜测的覆盖值',
+      source: 'ai',
+    },
+    { preserveUserOverride: true }
+  );
+  assert.equal(preserved.meaning, '大模型自回归推理中的键值注意力缓存机制');
+  assert.equal(preserved.source, 'user');
+
+  // 离线接口命中新录入多词术语
+  const localResp = await app.request('/api/analyze/local-vocab', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sentences: [{ id: 's-kv', blockId: 'b-kv', text: 'Reusing KV Cache accelerates decoding speed.' }],
+      filterLevel: 'hide_cet6',
+    }),
+  });
+  assert.equal(localResp.status, 200);
+  const localJson = (await localResp.json()) as { words: Array<{ word: string; contextMeaning?: string; source: string }> };
+  const kvHit = localJson.words.find((w) => w.word.toLowerCase() === 'kv cache');
+  assert.ok(kvHit, 'newly saved multi-word term KV Cache should match offline');
+  assert.equal(kvHit.source, 'glossary');
+
+  const updatedClientWords = applyGlossaryTermToWords(items, llms, {
+    ...putJson.term,
+    termKey: 'llm',
+    lemma: 'llm',
+    source: 'user',
+  });
+  assert.equal(updatedClientWords.find((w) => w.word === 'LLMs')?.contextMeaning, '大模型自回归推理中的键值注意力缓存机制');
+
+  // 3) 删除术语
+  const delResp = await app.request(`/api/glossary/${encodeURIComponent(putJson.term.termKey)}`, {
+    method: 'DELETE',
+  });
+  assert.equal(delResp.status, 200);
+  assert.deepEqual(await delResp.json(), { ok: true });
 
   db.close();
 });

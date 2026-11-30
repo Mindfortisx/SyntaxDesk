@@ -1,4 +1,5 @@
-import { Check, Filter, Loader2, Star, Volume2, X } from 'lucide-react';
+import { useState } from 'react';
+import { Check, Filter, Loader2, Pencil, Sparkles, Star, Volume2, X } from 'lucide-react';
 import type { VocabFilterLevel, VocabItem } from '../../shared/types.js';
 
 interface VocabPanelProps {
@@ -15,6 +16,12 @@ interface VocabPanelProps {
   onSpeakWord: (word: string) => void;
   onBookmarkWord: (word: VocabItem) => void;
   onMarkMastered: (word: VocabItem) => void;
+  onLookupWordAI?: (word: VocabItem) => Promise<void>;
+  onSaveGlossaryTerm?: (
+    word: VocabItem,
+    payload: { fullName: string; meaning: string; domain: string }
+  ) => Promise<void>;
+  lookingUpWordKey?: string | null;
 }
 
 const FILTER_OPTIONS: Array<{ value: VocabFilterLevel; label: string }> = [
@@ -26,7 +33,7 @@ const FILTER_OPTIONS: Array<{ value: VocabFilterLevel; label: string }> = [
   { value: 'hide_cet6', label: '仅保留考研/雅思/高难词' },
 ];
 
-/** 阅读页左侧核心生词列表面板：提供考级过滤、动词时态高亮、发音与收藏/已掌握操作。 */
+/** 阅读页左侧核心生词列表面板：提供考级过滤、学术术语防误读提示、AI 单点查词与手动纠偏。 */
 export function VocabPanel({
   words,
   loading,
@@ -41,7 +48,29 @@ export function VocabPanel({
   onSpeakWord,
   onBookmarkWord,
   onMarkMastered,
+  onLookupWordAI,
+  onSaveGlossaryTerm,
+  lookingUpWordKey,
 }: VocabPanelProps) {
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editFullName, setEditFullName] = useState('');
+  const [editMeaning, setEditMeaning] = useState('');
+  const [editDomain, setEditDomain] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  /** 打开指定词汇的内联专业释义纠偏编辑器。 */
+  const openEditor = (item: VocabItem, cardKey: string) => {
+    setEditingKey(cardKey);
+    setEditFullName(item.fullName ?? '');
+    setEditMeaning(
+      item.contextMeaning ??
+        (item.difficultyLabel === '未收录' || item.difficultyLabel === '专业术语'
+          ? ''
+          : item.translation.split('\n')[0] ?? '')
+    );
+    setEditDomain(item.domain ?? '');
+  };
+
   return (
     <aside className="flex h-full flex-col border-r border-stone-200 bg-white/85">
       {/* Header & Controls */}
@@ -111,13 +140,23 @@ export function VocabPanel({
           </div>
         ) : (
           words.map((item) => {
+            const cardKey = `${item.lemma}-${item.word}`;
             const isHighlighted =
               highlightedWord &&
               (highlightedWord.toLowerCase() === item.word.toLowerCase() ||
                 highlightedWord.toLowerCase() === item.lemma.toLowerCase());
+            const isLookingUp = lookingUpWordKey === cardKey;
+            const isUnlistedTerm =
+              item.difficultyLabel === '未收录' || item.difficultyLabel === '专业术语';
+            const isEditing = editingKey === cardKey;
+            const showDictReference =
+              Boolean(item.translation) &&
+              item.translation !== item.contextMeaning &&
+              !isUnlistedTerm;
+
             return (
               <div
-                key={`${item.lemma}-${item.word}`}
+                key={cardKey}
                 onClick={() => onSelectWord(item)}
                 className={`cursor-pointer rounded-xl border p-3 transition ${
                   isHighlighted
@@ -136,9 +175,26 @@ export function VocabPanel({
                         <span className="font-mono text-xs text-stone-500">{item.phonetic}</span>
                       )}
                     </div>
+                    {item.fullName && (
+                      <p className="mt-0.5 text-[11px] font-medium text-sky-800">{item.fullName}</p>
+                    )}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {onSaveGlossaryTerm && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isEditing) setEditingKey(null);
+                          else openEditor(item, cardKey);
+                        }}
+                        title="编辑/纠偏专业释义并存入本机术语库"
+                        className="rounded-md p-1 text-stone-400 hover:bg-stone-100 hover:text-stone-800"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -183,9 +239,15 @@ export function VocabPanel({
                   </div>
                 </div>
 
-                {/* Badges: difficulty + verb tense */}
+                {/* Badges: difficulty + pos + verb tense */}
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                  <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600">
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      item.source === 'glossary'
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-stone-100 text-stone-600'
+                    }`}
+                  >
                     {item.difficultyLabel}
                   </span>
                   {item.pos && (
@@ -203,19 +265,116 @@ export function VocabPanel({
                   )}
                 </div>
 
-                {/* Meanings */}
-                {item.contextMeaning && (
-                  <p className="mt-2 rounded-lg bg-amber-50/60 px-2 py-1 text-xs leading-relaxed font-medium text-amber-950">
-                    语境义：{item.contextMeaning}
-                  </p>
+                {/* Domain / AI Context Meaning (Primary to prevent misreading) */}
+                {item.contextMeaning ? (
+                  <>
+                    <div className="mt-2 rounded-lg border border-amber-200/70 bg-amber-50/75 px-2.5 py-1.5 text-xs leading-relaxed font-medium text-amber-950">
+                      <span className="mr-1 font-semibold text-amber-800">
+                        {item.source === 'glossary' ? '专业术语' : '语境义'}：
+                      </span>
+                      {item.contextMeaning}
+                    </div>
+                    {showDictReference && (
+                      <p className="mt-1.5 whitespace-pre-line text-[11px] leading-relaxed text-stone-400">
+                        通用词典参考：{item.translation}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  item.translation && (
+                    <p
+                      className={`mt-1.5 whitespace-pre-line text-xs leading-relaxed ${
+                        isUnlistedTerm ? 'text-stone-500' : 'text-stone-700'
+                      }`}
+                    >
+                      {item.translation}
+                    </p>
+                  )
                 )}
-                {item.translation && (
-                  <p className="mt-1.5 whitespace-pre-line text-xs leading-relaxed text-stone-700">
-                    {item.translation}
-                  </p>
-                )}
+
                 {item.verbForms && (
                   <p className="mt-1 text-[11px] text-stone-400">{item.verbForms}</p>
+                )}
+
+                {/* Quick single-term AI lookup button for unlisted or technical terms */}
+                {onLookupWordAI && isUnlistedTerm && !isEditing && (
+                  <div className="mt-2 flex items-center justify-end">
+                    <button
+                      type="button"
+                      disabled={isLookingUp}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void onLookupWordAI(item);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      {isLookingUp ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-amber-700" />
+                      )}
+                      {isLookingUp ? '解析中...' : 'AI 查专业义'}
+                    </button>
+                  </div>
+                )}
+
+                {/* Inline glossary edit form */}
+                {isEditing && onSaveGlossaryTerm && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-2.5 space-y-1.5 rounded-lg border border-stone-200 bg-stone-50 p-2.5 text-xs"
+                  >
+                    <input
+                      type="text"
+                      value={editFullName}
+                      onChange={(e) => setEditFullName(e.target.value)}
+                      placeholder="英文全称（可选，如 Large Language Model）"
+                      className="w-full rounded border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-800 outline-none focus:border-amber-500"
+                    />
+                    <input
+                      type="text"
+                      value={editMeaning}
+                      onChange={(e) => setEditMeaning(e.target.value)}
+                      placeholder="精准专业中文释义（必填）"
+                      className="w-full rounded border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-800 outline-none focus:border-amber-500"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={editDomain}
+                        onChange={(e) => setEditDomain(e.target.value)}
+                        placeholder="领域（如 AI / NLP）"
+                        className="min-w-0 flex-1 rounded border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-800 outline-none focus:border-amber-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEditingKey(null)}
+                        className="rounded border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-600 hover:bg-stone-100"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingEdit || !editMeaning.trim()}
+                        onClick={async () => {
+                          setSavingEdit(true);
+                          try {
+                            await onSaveGlossaryTerm(item, {
+                              fullName: editFullName,
+                              meaning: editMeaning,
+                              domain: editDomain,
+                            });
+                            setEditingKey(null);
+                          } finally {
+                            setSavingEdit(false);
+                          }
+                        }}
+                        className="rounded bg-stone-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-stone-800 disabled:opacity-45"
+                      >
+                        {savingEdit ? '保存...' : '存入术语库'}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             );

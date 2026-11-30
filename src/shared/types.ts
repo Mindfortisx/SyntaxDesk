@@ -69,6 +69,8 @@ export interface VocabItem {
   lemma: string;
   phonetic: string;
   pos: string;
+  fullName?: string;
+  domain?: string;
   translation: string;
   contextMeaning?: string;
   isVerb: boolean;
@@ -82,7 +84,19 @@ export interface VocabItem {
   exampleSentenceId: string;
   isMastered: boolean;
   isBookmarked: boolean;
-  source: 'dict' | 'ai' | 'merged';
+  source: 'dict' | 'ai' | 'merged' | 'glossary';
+}
+
+export interface TermGlossaryItem {
+  termKey: string;
+  displayTerm: string;
+  lemma: string;
+  fullName: string;
+  pos: string;
+  meaning: string;
+  domain: string;
+  source: 'ai' | 'user' | 'seed';
+  updatedAt: string;
 }
 
 export interface SentenceStructurePart {
