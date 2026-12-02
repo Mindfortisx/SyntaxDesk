@@ -70,6 +70,7 @@ export function FlashcardReview({
 
   const speech = useSpeech({ settings });
 
+  /** 加载待复习卡片队列并重置当前轮次索引。 */
   const loadQueue = useCallback(async () => {
     setLoading(true);
     try {

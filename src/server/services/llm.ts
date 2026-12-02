@@ -44,7 +44,69 @@ interface LLMRawPayload {
   sentences?: LLMSentencePayload[];
 }
 
-/** 根据当前系统设置提取生效的大模型厂商、模型名称、API Key 与端点地址。 */
+/** 判断 OpenAI 兼容接口地址是否指向本机部署大模型（如 Ollama / LM Studio，可免填 API Key）。 */
+export function isLocalOpenAIEndpoint(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
+/** 探测本机 Ollama 服务当前已安装的模型名称列表（仅允许本机地址以防 SSRF）。 */
+export async function detectLocalOllamaModels(baseUrl = 'http://127.0.0.1:11434'): Promise<{
+  ok: boolean;
+  baseUrl: string;
+  models: string[];
+  error?: string;
+}> {
+  const fallback = 'http://127.0.0.1:11434';
+  const candidate = (baseUrl || fallback).trim().replace(/\/v1\/?$/i, '').replace(/\/+$/, '');
+  let originUrl = fallback;
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !['http:', 'https:'].includes(parsed.protocol) ||
+      (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1')
+    ) {
+      return {
+        ok: false,
+        baseUrl: candidate,
+        models: [],
+        error: '仅允许探测本机 Ollama 地址（localhost / 127.0.0.1）。',
+      };
+    }
+    originUrl = `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return { ok: false, baseUrl: candidate, models: [], error: 'Ollama 地址格式无效。' };
+  }
+
+  try {
+    const res = await fetch(`${originUrl}/api/tags`, {
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) {
+      return { ok: false, baseUrl: originUrl, models: [], error: `本地 Ollama 返回 HTTP ${res.status}` };
+    }
+    const data = (await res.json()) as { models?: Array<{ name?: string; model?: string }> };
+    const models = (data.models ?? [])
+      .map((m) => (m.name || m.model || '').trim())
+      .filter(Boolean);
+    return { ok: true, baseUrl: originUrl, models };
+  } catch {
+    return {
+      ok: false,
+      baseUrl: originUrl,
+      models: [],
+      error: '未检测到运行中的本机 Ollama（11434 端口），请先启动 Ollama 或使用在线 API。',
+    };
+  }
+}
+
+/** 根据当前系统设置提取生效的大模型厂商、模型名称、API Key 与端点地址（本机端点自动放行免填 Key）。 */
 function getActiveModelConfig(settings: AppSettings) {
   if (settings.llmProvider === 'gemini') {
     return {
@@ -52,13 +114,18 @@ function getActiveModelConfig(settings: AppSettings) {
       apiKey: settings.geminiApiKey.trim(),
       model: settings.geminiModel.trim() || 'gemini-2.5-flash',
       baseUrl: '',
+      isLocalEndpoint: false,
     };
   }
+  const baseUrl = (settings.openaiBaseUrl.trim() || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
+  const isLocalEndpoint = isLocalOpenAIEndpoint(baseUrl);
+  const rawKey = settings.openaiApiKey.trim();
   return {
     provider: 'openai_compat' as const,
-    apiKey: settings.openaiApiKey.trim(),
-    model: settings.openaiModel.trim() || 'deepseek-chat',
-    baseUrl: (settings.openaiBaseUrl.trim() || 'https://api.deepseek.com/v1').replace(/\/+$/, ''),
+    apiKey: rawKey || (isLocalEndpoint ? 'local-llm' : ''),
+    model: settings.openaiModel.trim() || (isLocalEndpoint ? 'qwen2.5:7b' : 'deepseek-chat'),
+    baseUrl,
+    isLocalEndpoint,
   };
 }
 
@@ -389,7 +456,172 @@ function mergeWordsWithAI(
   return merged;
 }
 
-/** 对指定句子范围执行深度语法精析（命中 SQLite 缓存时零 Token 返回）。 */
+const SAMPLE_ANALYSIS_BY_SNIPPET: Array<{
+  match: string;
+  payload: LLMSentencePayload;
+}> = [
+  {
+    match: 'How Deep Reading Reshapes Analytical Thinking',
+    payload: {
+      sentenceId: '',
+      translation: '深度阅读如何重塑分析性思维（零配置示范文章主题）',
+      structureSummary: '疑问副词引导名词性标题 (How + 主语 Deep Reading + 谓语 Reshapes + 宾语 Analytical Thinking)',
+      structureParts: [
+        { role: '方式疑问词', text: 'How', note: '引导方法论/机制主题' },
+        { role: '主语', text: 'Deep Reading', note: '复合名词短语：深度阅读' },
+        { role: '谓语动词', text: 'Reshapes', note: '重塑、深刻改变' },
+        { role: '宾语', text: 'Analytical Thinking', note: '分析性思维' },
+      ],
+      grammarPoints: [
+        { title: '英文文章标题常见动宾凝练句型', explanation: '使用第三人称单数现在时动词（Reshapes）表达普遍规律或核心论点。' },
+      ],
+      phrases: [{ phrase: 'analytical thinking', meaning: '分析性思维、批判剖析能力' }],
+    },
+  },
+  {
+    match: 'In an era dominated by rapid scrolling',
+    payload: {
+      sentenceId: '',
+      translation: '在一个被快速滑屏主导的时代里，深度阅读正日益成为一种需要刻意坚持的自律习惯。',
+      structureSummary: '时间状语 (In an era + 过去分词定语 dominated...) + 主语 (deep reading) + 系动词 (has become) + 表语 (an increasingly deliberate discipline)',
+      structureParts: [
+        { role: '介词时间状语 + 过去分词定语', text: 'In an era dominated by rapid scrolling', note: 'dominated by... 作后置定语修饰 era' },
+        { role: '主语', text: 'deep reading' },
+        { role: '系动词', text: 'has become', note: '现在完成时强调持续至今的趋势' },
+        { role: '表语', text: 'an increasingly deliberate discipline', note: 'deliberate 表示“有意识的、审慎的”' },
+      ],
+      grammarPoints: [
+        { title: '过去分词作后置定语', explanation: 'dominated by rapid scrolling 省略了关系代词 that is，修饰 era，表示被动特征。' },
+      ],
+      phrases: [{ phrase: 'deliberate discipline', meaning: '刻意修习的自律能力' }],
+    },
+  },
+  {
+    match: 'Researchers who have investigated cognitive habits',
+    payload: {
+      sentenceId: '',
+      translation: '在多所高校研究过认知习惯的学者认为，持续的专注力能让读者去评估复杂论点，而不仅仅是吸收零散的标题信息。',
+      structureSummary: '主语 (Researchers + 定语从句 who...) + 谓语 (argue) + 宾语从句 (that sustained attention allows readers to evaluate... rather than...)',
+      structureParts: [
+        { role: '主语', text: 'Researchers' },
+        { role: '限制性定语从句', text: 'who have investigated cognitive habits across universities', note: '修饰 Researchers' },
+        { role: '主句谓语', text: 'argue' },
+        { role: 'that 宾语从句', text: 'that sustained attention allows readers to evaluate complex arguments rather than merely absorbing isolated headlines', note: 'rather than 后接动名词 absorbing 作对比' },
+      ],
+      grammarPoints: [
+        { title: 'rather than 连接并列对比', explanation: 'evaluate... 与 absorbing... 形成行为对比，意为“评估复杂论点，而不是仅仅吸收孤立标题”。' },
+      ],
+      phrases: [
+        { phrase: 'sustained attention', meaning: '持续的专注力' },
+        { phrase: 'isolated headlines', meaning: '孤立碎片化的标题' },
+      ],
+    },
+  },
+  {
+    match: 'When students encounter unfamiliar academic prose',
+    payload: {
+      sentenceId: '',
+      translation: '当学生遇到陌生的学术文本时，他们之所以常常感到吃力，往往不是因为某个单词有多生僻，而是因为从句把主干核心推迟到了好几行之后。',
+      structureSummary: '时间状语从句 (When...) + 主语 (they) + 谓语 (struggle) + 否定与肯定原因状语 (not because... but because...)',
+      structureParts: [
+        { role: '时间状语从句', text: 'When students encounter unfamiliar academic prose' },
+        { role: '主句主谓', text: 'they often struggle' },
+        { role: '原因对比结构', text: 'not because individual words are completely obscure, but because subordinate clauses suspend the main point across several lines', note: 'not... but... 揭示真正难点在于句法跨度' },
+      ],
+      grammarPoints: [
+        { title: 'not because... but because... 原因对照', explanation: '用于否定常见误区并强调真正原因，学术论证中极高频的纠偏句式。' },
+      ],
+      phrases: [{ phrase: 'subordinate clauses', meaning: '从句（定语/状语/名词性从句）' }],
+    },
+  },
+  {
+    match: 'By breaking a dense sentence into its core subject',
+    payload: {
+      sentenceId: '',
+      translation: '通过把浓缩复杂的长句拆解为核心主语、谓语动词和修饰语，学习者就能逐步建立流利理解所需的句法直觉。',
+      structureSummary: '方式状语 (By breaking...) + 主语 (a learner) + 谓语 (builds) + 宾语 (the structural intuition + 过去分词定语 required...)',
+      structureParts: [
+        { role: 'By 动名词方式状语', text: 'By breaking a dense sentence into its core subject, verb, and modifiers' },
+        { role: '主谓宾', text: 'a learner gradually builds the structural intuition' },
+        { role: '后置定语', text: 'required for fluent comprehension', note: '过去分词短语修饰 intuition' },
+      ],
+      grammarPoints: [
+        { title: 'break A into B 结构', explanation: '意为“把 A 拆解为 B”，此处点明 SyntaxDesk 核心读句方法论。' },
+      ],
+      phrases: [{ phrase: 'structural intuition', meaning: '句法结构直觉' }],
+    },
+  },
+  {
+    match: 'Although concrete seawalls initially seemed',
+    payload: {
+      sentenceId: '',
+      translation: '尽管混凝土海堤最初看似抵御涨潮最直接的防线，但工程师后来意识到，修复后的湿地能更有效地缓冲风暴潮，同时复苏当地生态系统。',
+      structureSummary: '让步状语从句 (Although...) + 主语 (engineers) + 谓语 (realized) + 宾语从句 (that restored wetlands could absorb... while reviving...)',
+      structureParts: [
+        { role: '让步状语从句', text: 'Although concrete seawalls initially seemed like the most straightforward defense against rising tides' },
+        { role: '主句主谓', text: 'engineers later realized' },
+        { role: 'that 宾语从句', text: 'that restored wetlands could absorb storm surges far more effectively' },
+        { role: '伴随时间从句省略', text: 'while simultaneously reviving local ecosystems', note: 'while + 现在分词表示同时发生的积极结果' },
+      ],
+      grammarPoints: [
+        { title: 'while + doing 省略主语的并发状语', explanation: '逻辑主语与从句主语 restored wetlands 一致，省略了 they were。' },
+      ],
+      phrases: [
+        { phrase: 'storm surges', meaning: '风暴潮' },
+        { phrase: 'reviving local ecosystems', meaning: '复苏当地生态系统' },
+      ],
+    },
+  },
+];
+
+/** 为内置示范文章提供无需 API Key 的高质量离线精析预览样例，降低新用户零配置上手门槛。 */
+function buildSamplePreviewResponse(
+  db: DatabaseSync,
+  localWords: VocabItem[],
+  sentences: SentenceItem[]
+): DeepAnalysisResponse | null {
+  let matchedAny = false;
+  const sampleSentences: SentenceGrammar[] = sentences.map((s) => {
+    const matched = SAMPLE_ANALYSIS_BY_SNIPPET.find((item) => s.text.includes(item.match));
+    if (matched) {
+      matchedAny = true;
+      return {
+        sentenceId: s.id,
+        sentenceText: s.text,
+        translation: matched.payload.translation,
+        structureSummary: matched.payload.structureSummary ?? '',
+        structureParts: matched.payload.structureParts ?? [],
+        grammarPoints: matched.payload.grammarPoints ?? [],
+        phrases: matched.payload.phrases ?? [],
+        cached: true,
+        source: 'ai',
+      };
+    }
+    return {
+      sentenceId: s.id,
+      sentenceText: s.text,
+      translation: '（离线示范文章提示：点击其余核心长难句可查看内置精析样例，配置个人 API Key 或本机 Ollama 后可解锁全部任意文本解析。）',
+      structureSummary: '主句示例（零配置离线体验模式）',
+      structureParts: [{ role: '示范句子', text: s.text }],
+      grammarPoints: [],
+      phrases: [],
+      cached: true,
+      source: 'ai',
+    };
+  });
+
+  if (!matchedAny) return null;
+  const mergedWords = mergeWordsWithAI(db, localWords, [], sentences);
+  return {
+    words: mergedWords,
+    sentences: sampleSentences,
+    cached: true,
+    provider: 'openai_compat',
+    model: 'builtin-sample-preview',
+  };
+}
+
+/** 对指定句子范围执行深度语法精析（命中 SQLite 缓存时零 Token 返回，内置示范文支持无 Key 预览）。 */
 export async function runDeepAnalysis(
   db: DatabaseSync,
   settings: AppSettings,
@@ -402,13 +634,17 @@ export async function runDeepAnalysis(
   }
 ): Promise<DeepAnalysisResponse> {
   const cfg = getActiveModelConfig(settings);
+  const localWords = extractLocalVocab(db, input.sentences, input.filterLevel);
+
   if (!cfg.apiKey) {
+    if (input.documentId === 'sample-deep-reading') {
+      const sampleRes = buildSamplePreviewResponse(db, localWords, input.sentences);
+      if (sampleRes) return sampleRes;
+    }
     throw new Error(
-      '尚未配置大模型 API Key。请先前往顶部「设置」填入 OpenAI 兼容（如 DeepSeek）或 Gemini API Key。'
+      '尚未配置大模型 API Key。请前往顶部「设置」填入 DeepSeek / Gemini API Key，或选择本机 Ollama（免填 Key）。'
     );
   }
-
-  const localWords = extractLocalVocab(db, input.sentences, input.filterLevel);
 
   const cacheKey = crypto
     .createHash('sha256')

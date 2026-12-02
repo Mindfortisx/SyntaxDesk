@@ -5,7 +5,15 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
-import { getClientDistDir, resolveStaticAssetPath } from './paths.js';
+import {
+  getClientDistDir,
+  getDataDir,
+  getDefaultDataDir,
+  getDefaultDbPath,
+  getStorageConfigPath,
+  readConfiguredDataDir,
+  resolveStaticAssetPath,
+} from './paths.js';
 import type {
   AppSettings,
   NoteCreateInput,
@@ -17,6 +25,7 @@ import type {
 import {
   addBookmark,
   addMasteredWord,
+  closeSharedDb,
   createNote,
   deleteBookmark,
   deleteDocument,
@@ -27,6 +36,7 @@ import {
   getDictStats,
   getDocumentById,
   getNoteById,
+  getReadingSession,
   getSettings,
   insertDocument,
   listBookmarks,
@@ -34,6 +44,7 @@ import {
   listMasteredWords,
   listNotes,
   removeMasteredWord,
+  saveReadingSession,
   saveSettings,
   updateBookmarkNote,
   updateDocument,
@@ -55,10 +66,22 @@ import {
   parsePdfBuffer,
 } from './services/docParsers.js';
 import {
+  detectLocalOllamaModels,
   lookupAcademicTermWithAI,
   runDeepAnalysis,
   testLLMConnection,
 } from './services/llm.js';
+import {
+  ensureDailyAutoBackup,
+  exportBackup,
+  importBackup,
+  listAutoBackups,
+  restoreFromAutoBackup,
+  switchStorageDirectory,
+} from './services/backup.js';
+import { getSecretStorageStatus, registerSecretCipher } from './services/secretStore.js';
+
+export { closeSharedDb, getStorageConfigPath, readConfiguredDataDir, registerSecretCipher };
 import {
   exportBookmarksAsAnkiTsv,
   exportBookmarksAsMarkdown,
@@ -101,10 +124,41 @@ const STATIC_MIME_TYPES: Record<string, string> = {
 };
 
 /** 创建并配置 SyntaxDesk 的 Hono 后端应用实例，可选挂载生产前端静态资源目录。 */
-export function createApp(customDb?: DatabaseSync, options?: { staticDir?: string | null }) {
+export function createApp(
+  customDb?: DatabaseSync,
+  options?: {
+    staticDir?: string | null;
+    dataDir?: string;
+    dbPath?: string;
+    skipAutoBackup?: boolean;
+  }
+) {
   const app = new Hono();
-  const db = customDb ?? getDb();
+  // 通过 Proxy 透明转发共享数据库调用，在热导入替换库文件并重连后仍可无感访问新实例
+  const db: DatabaseSync =
+    customDb ??
+    new Proxy({} as DatabaseSync, {
+      get(_target, prop) {
+        const instance = getDb();
+        const val = Reflect.get(instance, prop, instance);
+        return typeof val === 'function' ? val.bind(instance) : val;
+      },
+    });
+  /** 返回当前请求周期生效的本地可写数据目录路径。 */
+  const resolveActiveDataDir = () => options?.dataDir ?? getDataDir();
+  /** 返回当前请求周期生效的本地 SQLite 数据库文件路径。 */
+  const resolveActiveDbPath = () => options?.dbPath ?? getDefaultDbPath();
+
   seedCoreWordsIfEmpty(db);
+  if (!customDb && !options?.skipAutoBackup) {
+    setTimeout(() => {
+      try {
+        ensureDailyAutoBackup(db, resolveActiveDataDir(), 7);
+      } catch {
+        // 自动快照失败不阻塞主服务启动
+      }
+    }, 1200).unref();
+  }
 
   app.use('/api/*', async (c, next) => {
     const origin = c.req.header('Origin');
@@ -149,15 +203,27 @@ export function createApp(customDb?: DatabaseSync, options?: { staticDir?: strin
     const body = (await c.req.json()) as {
       progressRatio?: number;
       lastSentenceId?: string | null;
+      lastScrollY?: number;
     };
     const ok = updateDocumentProgress(
       db,
       c.req.param('id'),
       Number(body.progressRatio ?? 0),
-      body.lastSentenceId ?? null
+      body.lastSentenceId ?? null,
+      typeof body.lastScrollY === 'number' ? body.lastScrollY : undefined
     );
     if (!ok) return c.json({ error: '文档不存在' }, 404);
     return c.json({ ok: true });
+  });
+
+  app.get('/api/reading-session', (c) => {
+    return c.json({ session: getReadingSession(db) });
+  });
+
+  app.put('/api/reading-session', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as Parameters<typeof saveReadingSession>[1];
+    const session = saveReadingSession(db, body);
+    return c.json({ session });
   });
 
   app.put('/api/documents/:id', async (c) => {
@@ -800,6 +866,166 @@ export function createApp(customDb?: DatabaseSync, options?: { staticDir?: strin
     } catch (err) {
       const message = err instanceof Error ? err.message : '连接测试失败';
       return c.json({ ok: false, error: message }, 400);
+    }
+  });
+
+  app.get('/api/settings/ollama-models', async (c) => {
+    const baseUrl = c.req.query('baseUrl');
+    const result = await detectLocalOllamaModels(baseUrl);
+    return c.json(result);
+  });
+
+  app.get('/api/storage/info', (c) => {
+    const dataDir = resolveActiveDataDir();
+    const defaultDataDir = getDefaultDataDir();
+    const dbPath = resolveActiveDbPath();
+    let dbSizeBytes = 0;
+    try {
+      if (dbPath !== ':memory:' && fs.existsSync(dbPath)) {
+        dbSizeBytes = fs.statSync(dbPath).size;
+      }
+    } catch {
+      dbSizeBytes = 0;
+    }
+    return c.json({
+      dataDir,
+      defaultDataDir,
+      dbPath,
+      dbSizeBytes,
+      isCustomDir: path.resolve(dataDir) !== path.resolve(defaultDataDir),
+      canSwitchDir: Boolean(getStorageConfigPath()),
+      autoBackupDir: path.join(dataDir, 'backups', 'auto'),
+      autoBackups: listAutoBackups(dataDir),
+      secretStorage: getSecretStorageStatus(),
+    });
+  });
+
+  app.post('/api/storage/switch-dir', async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        targetDir?: string;
+        mode?: 'migrate' | 'attach';
+      };
+      if (!body.targetDir?.trim()) {
+        return c.json({ error: '请选择目标存储目录。' }, 400);
+      }
+      const mode = body.mode === 'attach' ? 'attach' : 'migrate';
+      const result = switchStorageDirectory(db, {
+        currentDataDir: resolveActiveDataDir(),
+        targetDir: body.targetDir,
+        mode,
+        storageConfigPath: getStorageConfigPath(),
+      });
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '切换数据库存储目录失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post('/api/storage/backup/export', async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        encrypted?: boolean;
+        passphrase?: string;
+        targetPath?: string;
+      };
+      const encrypted = body.encrypted !== false;
+      const out = exportBackup(db, {
+        encrypted,
+        passphrase: body.passphrase,
+        targetPath: body.targetPath,
+      });
+      if (out.filePath) {
+        return c.json({
+          ok: true,
+          filePath: out.filePath,
+          fileName: out.fileName,
+          encrypted,
+          sanitized: true,
+          sizeBytes: out.buffer.length,
+        });
+      }
+      return new Response(new Uint8Array(out.buffer), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Disposition': buildContentDisposition(out.fileName),
+          'Cache-Control': 'no-store',
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '导出备份失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post('/api/storage/backup/import', async (c) => {
+    try {
+      const contentType = c.req.header('content-type') || '';
+      let inputBuffer: Buffer | undefined;
+      let sourcePath: string | undefined;
+      let passphrase: string | undefined;
+
+      if (contentType.includes('multipart/form-data')) {
+        const form = await c.req.parseBody();
+        const fileVal = form.file;
+        passphrase = typeof form.passphrase === 'string' ? form.passphrase : undefined;
+        if (fileVal && typeof fileVal === 'object' && 'arrayBuffer' in fileVal) {
+          inputBuffer = Buffer.from(await fileVal.arrayBuffer());
+        }
+      } else {
+        const body = (await c.req.json().catch(() => ({}))) as {
+          sourcePath?: string;
+          passphrase?: string;
+        };
+        sourcePath = body.sourcePath;
+        passphrase = body.passphrase;
+      }
+
+      const dbPath = resolveActiveDbPath();
+      if (dbPath === ':memory:') {
+        return c.json({ error: '内存模式不支持替换持久化数据库文件。' }, 400);
+      }
+
+      const result = importBackup({
+        currentDb: db,
+        dbPath,
+        dataDir: resolveActiveDataDir(),
+        inputBuffer,
+        inputFilePath: sourcePath,
+        passphrase,
+        onBeforeReplace: () => {
+          if (!customDb) closeSharedDb();
+        },
+      });
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '导入备份失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post('/api/storage/backup/restore-auto', async (c) => {
+    try {
+      const body = (await c.req.json()) as { fileName?: string };
+      const dbPath = resolveActiveDbPath();
+      if (dbPath === ':memory:') {
+        return c.json({ error: '内存模式不支持恢复数据库文件。' }, 400);
+      }
+      const result = restoreFromAutoBackup({
+        currentDb: db,
+        dbPath,
+        dataDir: resolveActiveDataDir(),
+        fileName: body.fileName ?? '',
+        onBeforeReplace: () => {
+          if (!customDb) closeSharedDb();
+        },
+      });
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '从自动备份恢复失败';
+      return c.json({ error: message }, 400);
     }
   });
 

@@ -55,6 +55,7 @@ export interface DocumentSummary {
   sentenceCount: number;
   progressRatio: number;
   lastSentenceId: string | null;
+  lastScrollY?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -222,6 +223,83 @@ export interface AppSettings {
   cloudTtsModel: string;
   cloudTtsVoice: string;
   shortcutToggleNotes: string;
+  onboardingCompleted?: boolean;
+  readerTipsDismissed?: boolean;
+}
+
+export type AppNavTab = 'library' | 'reader' | 'web' | 'notes' | 'bookmarks' | 'settings';
+
+export interface WebScrollPoint {
+  scrollY: number;
+  scrollRatio: number;
+  updatedAt: string;
+}
+
+export interface DocWebPoint {
+  url: string;
+  scrollY: number;
+  scrollRatio: number;
+  pageTitle?: string;
+  visitedUrls?: string[];
+  totalPages?: number;
+  updatedAt: string;
+}
+
+export interface ReadingSession {
+  tab: AppNavTab;
+  documentId: string | null;
+  webUrl: string;
+  webScrollMap: Record<string, WebScrollPoint>;
+  docWebMap: Record<string, DocWebPoint>;
+  updatedAt: string;
+}
+
+export interface AutoBackupEntry {
+  fileName: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface SecretStorageStatus {
+  available: boolean;
+  backend: 'safe_storage' | 'plain_permission_only';
+  keyDecryptFailed: boolean;
+}
+
+export interface StorageInfo {
+  dataDir: string;
+  defaultDataDir: string;
+  dbPath: string;
+  dbSizeBytes: number;
+  isCustomDir: boolean;
+  canSwitchDir: boolean;
+  autoBackupDir: string;
+  autoBackups: AutoBackupEntry[];
+  secretStorage: SecretStorageStatus;
+}
+
+export interface StorageSwitchResult {
+  ok: boolean;
+  dataDir: string;
+  mode: 'migrate' | 'attach';
+  requiresRestart: boolean;
+  message: string;
+}
+
+export interface BackupExportResult {
+  ok: boolean;
+  filePath?: string;
+  fileName: string;
+  encrypted: boolean;
+  sanitized: boolean;
+  sizeBytes: number;
+}
+
+export interface BackupImportResult {
+  ok: boolean;
+  rollbackFileName: string;
+  requiresRestart: boolean;
+  message: string;
 }
 
 export interface DictStats {

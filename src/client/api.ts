@@ -1,5 +1,7 @@
 import type {
   AppSettings,
+  BackupExportResult,
+  BackupImportResult,
   BookmarkItem,
   DeepAnalysisResponse,
   DictStats,
@@ -9,9 +11,12 @@ import type {
   NoteCreateInput,
   NoteItem,
   NoteUpdateInput,
+  ReadingSession,
   ReviewRating,
   ReviewStats,
   SentenceItem,
+  StorageInfo,
+  StorageSwitchResult,
   TermGlossaryItem,
   VocabFilterLevel,
   VocabItem,
@@ -46,13 +51,81 @@ export const api = {
     return requestJson<{ document: DocumentDetail }>(`/api/documents/${encodeURIComponent(id)}`);
   },
 
-  /** 同步保存当前文档阅读进度与最后停留句 ID。 */
-  updateProgress(id: string, progressRatio: number, lastSentenceId: string | null) {
+  /** 同步保存当前文档阅读进度、最后停留句 ID 与纵向滚动位置。 */
+  updateProgress(
+    id: string,
+    progressRatio: number,
+    lastSentenceId: string | null,
+    lastScrollY?: number
+  ) {
     return requestJson<{ ok: boolean }>(`/api/documents/${encodeURIComponent(id)}/progress`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ progressRatio, lastSentenceId }),
+      body: JSON.stringify({ progressRatio, lastSentenceId, lastScrollY }),
     });
+  },
+
+  /** 在窗口关闭或页面卸载前通过 keepalive 通道抢存最后阅读进度。 */
+  updateProgressKeepalive(
+    id: string,
+    progressRatio: number,
+    lastSentenceId: string | null,
+    lastScrollY?: number
+  ) {
+    return fetch(`/api/documents/${encodeURIComponent(id)}/progress`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ progressRatio, lastSentenceId, lastScrollY }),
+      keepalive: true,
+    }).catch(() => {});
+  },
+
+  /** 读取上次退出时的阅读会话信息（标签页、文章 ID 及各网页滚动坐标）。 */
+  getReadingSession() {
+    return requestJson<{ session: ReadingSession }>('/api/reading-session');
+  },
+
+  /** 更新最近阅读会话（标签页、当前文章、网页与书架网页文档滚动记忆点）。 */
+  saveReadingSession(
+    partial: Partial<Omit<ReadingSession, 'webScrollMap' | 'docWebMap'>> & {
+      webScrollUpdate?: { url: string; scrollY: number; scrollRatio: number };
+      docWebUpdate?: {
+        documentId: string;
+        url: string;
+        scrollY: number;
+        scrollRatio: number;
+        pageTitle?: string;
+        totalPages?: number;
+      };
+    }
+  ) {
+    return requestJson<{ session: ReadingSession }>('/api/reading-session', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(partial),
+    });
+  },
+
+  /** 页面关闭前通过 keepalive 同步最后阅读会话状态。 */
+  saveReadingSessionKeepalive(
+    partial: Partial<Omit<ReadingSession, 'webScrollMap' | 'docWebMap'>> & {
+      webScrollUpdate?: { url: string; scrollY: number; scrollRatio: number };
+      docWebUpdate?: {
+        documentId: string;
+        url: string;
+        scrollY: number;
+        scrollRatio: number;
+        pageTitle?: string;
+        totalPages?: number;
+      };
+    }
+  ) {
+    return fetch('/api/reading-session', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(partial),
+      keepalive: true,
+    }).catch(() => {});
   },
 
   /** 更新文档标题、来源引用或重排正文内容。 */
@@ -432,6 +505,94 @@ export const api = {
         body: JSON.stringify(partial ?? {}),
       }
     );
+  },
+
+  /** 探测本机 Ollama 服务中当前已安装的模型名称列表。 */
+  getOllamaModels(baseUrl?: string) {
+    const qs = baseUrl?.trim() ? `?baseUrl=${encodeURIComponent(baseUrl.trim())}` : '';
+    return requestJson<{ ok: boolean; baseUrl: string; models: string[]; error?: string }>(
+      `/api/settings/ollama-models${qs}`
+    );
+  },
+
+  /** 获取当前数据库存放路径、加密钥匙串状态与最近每日自动快照列表。 */
+  getStorageInfo() {
+    return requestJson<StorageInfo>('/api/storage/info');
+  },
+
+  /** 切换数据库存放目录（迁移当前库或挂接新目录已有库）。 */
+  switchStorageDir(targetDir: string, mode: 'migrate' | 'attach') {
+    return requestJson<StorageSwitchResult>('/api/storage/switch-dir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetDir, mode }),
+    });
+  },
+
+  /** 将脱敏后的加密或明文数据库备份直接保存到本机指定文件路径（桌面端）。 */
+  exportBackupToPath(payload: { encrypted: boolean; passphrase?: string; targetPath: string }) {
+    return requestJson<BackupExportResult>('/api/storage/backup/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /** 导出并触发浏览器下载脱敏加密 (.sdbackup) 或明文 (.db) 备份文件。 */
+  async downloadBackup(payload: { encrypted: boolean; passphrase?: string }) {
+    const res = await fetch('/api/storage/backup/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(data.error || `备份导出失败（HTTP ${res.status}）`);
+    }
+    const blob = await res.blob();
+    const fallbackName = payload.encrypted ? 'SyntaxDesk-Backup.sdbackup' : 'SyntaxDesk-Backup.db';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fallbackName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  /** 从本机指定路径导入 .sdbackup 加密备份或 .db 数据库恢复。 */
+  importBackupFromPath(sourcePath: string, passphrase?: string) {
+    return requestJson<BackupImportResult>('/api/storage/backup/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourcePath, passphrase }),
+    });
+  },
+
+  /** 通过表单上传 .sdbackup 或 .db 备份文件并恢复。 */
+  async importBackupUpload(file: File, passphrase?: string) {
+    const form = new FormData();
+    form.append('file', file);
+    if (passphrase) form.append('passphrase', passphrase);
+    const res = await fetch('/api/storage/backup/import', {
+      method: 'POST',
+      body: form,
+    });
+    const data = (await res.json().catch(() => ({}))) as BackupImportResult & { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `导入恢复失败（HTTP ${res.status}）`);
+    }
+    return data;
+  },
+
+  /** 从指定的本地每日自动快照回滚恢复数据库。 */
+  restoreAutoBackup(fileName: string) {
+    return requestJson<BackupImportResult>('/api/storage/backup/restore-auto', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName }),
+    });
   },
 
   /** 获取支持的 Edge 与云端英文语音音色列表。 */

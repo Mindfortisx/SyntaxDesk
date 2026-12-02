@@ -1,0 +1,450 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { AutoBackupEntry, BackupImportResult, StorageSwitchResult } from '../../shared/types.js';
+import { getSettings } from '../db.js';
+import {
+  ensureSecureDir,
+  ensureSecureFile,
+  validateDataDirPath,
+  writeConfiguredDataDir,
+} from '../paths.js';
+import { stripSettingSecrets } from './secretStore.js';
+
+const MAGIC_HEADER = Buffer.from('SDBK1\0\0\0', 'ascii');
+const FLAG_ENCRYPTED = 0x01;
+const SALT_LEN = 32;
+const IV_LEN = 12;
+const TAG_LEN = 16;
+const HEADER_LEN = MAGIC_HEADER.length + 1 + SALT_LEN + IV_LEN + TAG_LEN;
+const SCRYPT_PARAMS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
+const AUTO_BACKUP_RE = /^auto-(\d{4}-\d{2}-\d{2})\.db$/;
+
+/** 转义 SQLite 字符串字面量单引号，安全拼接路径型 PRAGMA / VACUUM 参数。 */
+function quoteSqlString(val: string): string {
+  return `'${val.replace(/'/g, "''")}'`;
+}
+
+/** 获取指定日期的 YYYY-MM-DD 本地日历串。 */
+function formatLocalDay(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 删除指定路径及其伴生 WAL/SHM 文件。 */
+function removeDbWithSidecars(dbFilePath: string): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    const target = `${dbFilePath}${suffix}`;
+    try {
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+      }
+    } catch {
+      // ignore cleanup failures
+    }
+  }
+}
+
+/** 删除快照文件伴生的 WAL/SHM 临时日志，保留主文件。 */
+function cleanupSidecarsOnly(dbFilePath: string): void {
+  for (const suffix of ['-wal', '-shm']) {
+    const side = `${dbFilePath}${suffix}`;
+    if (fs.existsSync(side)) {
+      try {
+        fs.unlinkSync(side);
+      } catch {
+        // ignore cleanup failures
+      }
+    }
+  }
+}
+
+/** 使用 SQLite VACUUM INTO 生成单文件一致性快照，并默认抹除所有 API 密钥以防泄露。 */
+export function createSanitizedSnapshot(
+  db: DatabaseSync,
+  snapshotPath: string,
+  options?: { keepSecrets?: boolean }
+): void {
+  const resolved = path.resolve(snapshotPath);
+  ensureSecureDir(path.dirname(resolved));
+  removeDbWithSidecars(resolved);
+
+  db.exec(`VACUUM INTO ${quoteSqlString(resolved)};`);
+  ensureSecureFile(resolved);
+
+  if (!options?.keepSecrets) {
+    const snapDb = new DatabaseSync(resolved);
+    try {
+      const row = snapDb
+        .prepare('SELECT value_json FROM settings WHERE key = ?')
+        .get('app_settings') as { value_json: string } | undefined;
+      if (row) {
+        try {
+          const parsed = JSON.parse(row.value_json);
+          const sanitized = stripSettingSecrets(parsed);
+          snapDb
+            .prepare('UPDATE settings SET value_json = ? WHERE key = ?')
+            .run(JSON.stringify(sanitized), 'app_settings');
+        } catch {
+          // ignore malformed settings JSON
+        }
+      }
+      snapDb.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;');
+    } finally {
+      snapDb.close();
+    }
+    cleanupSidecarsOnly(resolved);
+    ensureSecureFile(resolved);
+  }
+}
+
+/** 严格校验候选数据库文件头、SQLite 完整性与核心业务表结构。 */
+export function validateSqliteIntegrity(filePath: string): void {
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    throw new Error('备份或数据库文件不存在。');
+  }
+  const stat = fs.statSync(filePath);
+  if (stat.size < 100) {
+    throw new Error('文件体积过小，不是有效的 SQLite 数据库。');
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const head = Buffer.alloc(16);
+    fs.readSync(fd, head, 0, 16, 0);
+    if (!head.equals(SQLITE_HEADER)) {
+      throw new Error('文件格式无效：既不是加密备份 (.sdbackup)，也不是标准 SQLite 数据库。');
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const checkDb = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    const res = checkDb.prepare('PRAGMA integrity_check').get() as
+      | Record<string, unknown>
+      | undefined;
+    const status = res ? String(Object.values(res)[0] ?? '') : '';
+    if (status.toLowerCase() !== 'ok') {
+      throw new Error(`数据库完整性校验失败：${status || '未知错误'}`);
+    }
+
+    const tables = checkDb
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>;
+    const names = new Set(tables.map((t) => t.name));
+    for (const reqTable of ['documents', 'settings', 'bookmarks', 'notes']) {
+      if (!names.has(reqTable)) {
+        throw new Error(`数据库缺少核心业务表「${reqTable}」，无法作为 SyntaxDesk 库导入。`);
+      }
+    }
+  } finally {
+    checkDb.close();
+  }
+}
+
+/** 使用口令通过 scrypt + AES-256-GCM 加密原始 SQLite 字节流为 .sdbackup 载荷。 */
+export function encryptBackupBuffer(rawSqlite: Buffer, passphrase: string): Buffer {
+  const cleanPass = passphrase.trim();
+  if (cleanPass.length < 6) {
+    throw new Error('备份口令长度不能少于 6 个字符。');
+  }
+  const salt = crypto.randomBytes(SALT_LEN);
+  const iv = crypto.randomBytes(IV_LEN);
+  const key = crypto.scryptSync(cleanPass, salt, 32, SCRYPT_PARAMS);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ciphertext = Buffer.concat([cipher.update(rawSqlite), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([MAGIC_HEADER, Buffer.from([FLAG_ENCRYPTED]), salt, iv, tag, ciphertext]);
+}
+
+/** 判断字节流是否带有 SyntaxDesk 加密备份魔数头。 */
+export function isEncryptedBackupBuffer(buf: Buffer): boolean {
+  return buf.length >= MAGIC_HEADER.length && buf.subarray(0, MAGIC_HEADER.length).equals(MAGIC_HEADER);
+}
+
+/** 使用口令解密并校验完整性标签（AuthTag），口令错误或密文遭篡改立即抛错。 */
+export function decryptBackupBuffer(encryptedBuf: Buffer, passphrase: string): Buffer {
+  if (!isEncryptedBackupBuffer(encryptedBuf)) {
+    throw new Error('不是有效的 .sdbackup 加密备份文件。');
+  }
+  if (encryptedBuf.length <= HEADER_LEN) {
+    throw new Error('加密备份文件已损坏或内容不完整。');
+  }
+  const cleanPass = passphrase.trim();
+  if (!cleanPass) {
+    throw new Error('请输入导出备份时设置的解密口令。');
+  }
+
+  let offset = MAGIC_HEADER.length;
+  const flags = encryptedBuf[offset];
+  offset += 1;
+  if (flags !== FLAG_ENCRYPTED) {
+    throw new Error('不支持的备份加密版本标记。');
+  }
+  const salt = encryptedBuf.subarray(offset, offset + SALT_LEN);
+  offset += SALT_LEN;
+  const iv = encryptedBuf.subarray(offset, offset + IV_LEN);
+  offset += IV_LEN;
+  const tag = encryptedBuf.subarray(offset, offset + TAG_LEN);
+  offset += TAG_LEN;
+  const ciphertext = encryptedBuf.subarray(offset);
+
+  const key = crypto.scryptSync(cleanPass, salt, 32, SCRYPT_PARAMS);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  try {
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  } catch {
+    throw new Error('备份口令错误，或备份文件已被篡改/损坏，拒绝导入。');
+  }
+}
+
+/** 导出脱敏备份（默认口令加密为 .sdbackup，可选显式导出脱敏明文 .db）。 */
+export function exportBackup(
+  db: DatabaseSync,
+  options: {
+    encrypted: boolean;
+    passphrase?: string;
+    targetPath?: string;
+  }
+): { buffer: Buffer; fileName: string; filePath?: string } {
+  const day = formatLocalDay();
+  const defaultName = options.encrypted
+    ? `SyntaxDesk-Backup-${day}.sdbackup`
+    : `SyntaxDesk-Backup-${day}.db`;
+
+  const tmpSnap = path.join(os.tmpdir(), `syntaxdesk-export-${crypto.randomUUID()}.db`);
+  try {
+    createSanitizedSnapshot(db, tmpSnap, { keepSecrets: false });
+    const rawBuf = fs.readFileSync(tmpSnap);
+    const outBuf = options.encrypted
+      ? encryptBackupBuffer(rawBuf, options.passphrase ?? '')
+      : rawBuf;
+
+    if (options.targetPath?.trim()) {
+      const resolvedTarget = path.resolve(options.targetPath.trim());
+      if (resolvedTarget.includes('\0')) {
+        throw new Error('导出路径包含非法字符。');
+      }
+      ensureSecureDir(path.dirname(resolvedTarget));
+      fs.writeFileSync(resolvedTarget, outBuf, { mode: 0o600 });
+      ensureSecureFile(resolvedTarget);
+      return {
+        buffer: outBuf,
+        fileName: path.basename(resolvedTarget),
+        filePath: resolvedTarget,
+      };
+    }
+
+    return {
+      buffer: outBuf,
+      fileName: defaultName,
+    };
+  } finally {
+    removeDbWithSidecars(tmpSnap);
+  }
+}
+
+/** 导入加密 (.sdbackup) 或明文 (.db) 备份，校验后先留本地回滚快照再安全替换生效库。 */
+export function importBackup(options: {
+  currentDb: DatabaseSync | null;
+  dbPath: string;
+  dataDir: string;
+  inputBuffer?: Buffer;
+  inputFilePath?: string;
+  passphrase?: string;
+  onBeforeReplace?: () => void;
+}): BackupImportResult {
+  let payload: Buffer;
+  if (options.inputBuffer) {
+    payload = options.inputBuffer;
+  } else if (options.inputFilePath?.trim()) {
+    const resolvedSrc = path.resolve(options.inputFilePath.trim());
+    if (resolvedSrc.includes('\0') || !fs.existsSync(resolvedSrc) || !fs.statSync(resolvedSrc).isFile()) {
+      throw new Error('待导入的备份文件不存在。');
+    }
+    payload = fs.readFileSync(resolvedSrc);
+  } else {
+    throw new Error('未提供要导入的备份文件内容。');
+  }
+
+  const rawDbBuf = isEncryptedBackupBuffer(payload)
+    ? decryptBackupBuffer(payload, options.passphrase ?? '')
+    : payload;
+
+  const tmpCandidate = path.join(os.tmpdir(), `syntaxdesk-import-${crypto.randomUUID()}.db`);
+  try {
+    fs.writeFileSync(tmpCandidate, rawDbBuf, { mode: 0o600 });
+    validateSqliteIntegrity(tmpCandidate);
+
+    const preImportDir = path.join(options.dataDir, 'backups', 'pre-import');
+    ensureSecureDir(preImportDir);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const rollbackFileName = `pre-import-${stamp}.db`;
+    const rollbackPath = path.join(preImportDir, rollbackFileName);
+
+    if (options.currentDb) {
+      createSanitizedSnapshot(options.currentDb, rollbackPath, { keepSecrets: false });
+    } else if (fs.existsSync(options.dbPath)) {
+      fs.copyFileSync(options.dbPath, rollbackPath);
+      ensureSecureFile(rollbackPath);
+    }
+
+    options.onBeforeReplace?.();
+    ensureSecureDir(path.dirname(options.dbPath));
+    removeDbWithSidecars(options.dbPath);
+    fs.copyFileSync(tmpCandidate, options.dbPath);
+    ensureSecureFile(options.dbPath);
+
+    return {
+      ok: true,
+      rollbackFileName,
+      requiresRestart: true,
+      message: `备份已校验并成功导入！原数据库已留存回滚快照 ${rollbackFileName}，若原库存在加密 API Key 需在新环境重新填入。`,
+    };
+  } finally {
+    removeDbWithSidecars(tmpCandidate);
+  }
+}
+
+/** 在数据目录下生成每日自动脱敏快照，并滚动仅保留最近 N 份（默认 7 份）。 */
+export function ensureDailyAutoBackup(
+  db: DatabaseSync,
+  dataDir: string,
+  keepCount = 7,
+  dateOverride?: Date
+): AutoBackupEntry | null {
+  const autoDir = path.join(dataDir, 'backups', 'auto');
+  ensureSecureDir(autoDir);
+
+  const day = formatLocalDay(dateOverride);
+  const fileName = `auto-${day}.db`;
+  const targetPath = path.join(autoDir, fileName);
+
+  if (!fs.existsSync(targetPath)) {
+    createSanitizedSnapshot(db, targetPath, { keepSecrets: false });
+  }
+
+  const allEntries = listAutoBackups(dataDir);
+  if (allEntries.length > keepCount) {
+    for (const stale of allEntries.slice(keepCount)) {
+      const stalePath = path.join(autoDir, stale.fileName);
+      removeDbWithSidecars(stalePath);
+    }
+  }
+
+  const stat = fs.statSync(targetPath);
+  return {
+    fileName,
+    sizeBytes: stat.size,
+    createdAt: stat.mtime.toISOString(),
+  };
+}
+
+/** 列出自动备份目录中所有合法的每日快照（按日期降序排列）。 */
+export function listAutoBackups(dataDir: string): AutoBackupEntry[] {
+  const autoDir = path.join(dataDir, 'backups', 'auto');
+  if (!fs.existsSync(autoDir)) return [];
+
+  const entries: AutoBackupEntry[] = [];
+  for (const name of fs.readdirSync(autoDir)) {
+    if (!AUTO_BACKUP_RE.test(name)) continue;
+    const full = path.join(autoDir, name);
+    try {
+      const st = fs.statSync(full);
+      if (!st.isFile()) continue;
+      entries.push({
+        fileName: name,
+        sizeBytes: st.size,
+        createdAt: st.mtime.toISOString(),
+      });
+    } catch {
+      // ignore transient stat error
+    }
+  }
+  entries.sort((a, b) => b.fileName.localeCompare(a.fileName));
+  return entries;
+}
+
+/** 从指定日期的自动快照回滚恢复数据库（严格阻断文件名路径穿越）。 */
+export function restoreFromAutoBackup(options: {
+  currentDb: DatabaseSync | null;
+  dbPath: string;
+  dataDir: string;
+  fileName: string;
+  onBeforeReplace?: () => void;
+}): BackupImportResult {
+  const cleanName = options.fileName?.trim() ?? '';
+  if (!AUTO_BACKUP_RE.test(cleanName)) {
+    throw new Error('非法的自动备份文件名。');
+  }
+  const autoDir = path.resolve(options.dataDir, 'backups', 'auto');
+  const candidate = path.resolve(autoDir, cleanName);
+  const rel = path.relative(autoDir, candidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel) || !fs.existsSync(candidate)) {
+    throw new Error('指定的自动备份快照不存在。');
+  }
+  return importBackup({
+    currentDb: options.currentDb,
+    dbPath: options.dbPath,
+    dataDir: options.dataDir,
+    inputFilePath: candidate,
+    onBeforeReplace: options.onBeforeReplace,
+  });
+}
+
+/** 切换数据库存储目录（支持迁移当前库或挂接新目录已有库），完成后持久化配置。 */
+export function switchStorageDirectory(
+  db: DatabaseSync,
+  options: {
+    currentDataDir: string;
+    targetDir: string;
+    mode: 'migrate' | 'attach';
+    storageConfigPath: string | null;
+  }
+): StorageSwitchResult {
+  const checked = validateDataDirPath(options.targetDir);
+  if (!checked.ok) {
+    throw new Error(checked.error);
+  }
+  const resolvedTarget = checked.resolved;
+  const resolvedCurrent = path.resolve(options.currentDataDir);
+  if (resolvedTarget === resolvedCurrent) {
+    throw new Error('目标目录与当前存储目录相同，无需切换。');
+  }
+
+  ensureSecureDir(resolvedTarget);
+  const targetDbPath = path.join(resolvedTarget, 'syntaxdesk.db');
+
+  if (options.mode === 'migrate') {
+    if (fs.existsSync(targetDbPath)) {
+      throw new Error('目标目录中已存在 syntaxdesk.db，为防覆盖请改选「挂接已有库」或选择空目录。');
+    }
+    createSanitizedSnapshot(db, targetDbPath, { keepSecrets: true });
+  } else {
+    if (!fs.existsSync(targetDbPath)) {
+      throw new Error('目标目录中未找到 syntaxdesk.db，无法挂接已有库。');
+    }
+    validateSqliteIntegrity(targetDbPath);
+  }
+
+  writeConfiguredDataDir(resolvedTarget, options.storageConfigPath);
+  void getSettings;
+
+  return {
+    ok: true,
+    dataDir: resolvedTarget,
+    mode: options.mode,
+    requiresRestart: true,
+    message:
+      options.mode === 'migrate'
+        ? `已将当前数据库完整迁移至「${resolvedTarget}」（原目录文件已保留），重启应用后生效。`
+        : `已将数据库目录指向「${resolvedTarget}」，重启应用后生效。`,
+  };
+}

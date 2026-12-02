@@ -63,6 +63,7 @@ export function BookmarksView({
 
   const speech = useSpeech({ settings });
 
+  /** 加载当前筛选条件下的收藏词汇与句式卡片列表。 */
   const loadList = useCallback(async () => {
     const res = await api.listBookmarks({
       kind: kindFilter === 'all' ? undefined : kindFilter,
@@ -72,6 +73,7 @@ export function BookmarksView({
     setItems(res.bookmarks);
   }, [kindFilter, statusFilter, query]);
 
+  /** 刷新复习统计概览与记忆趋势数据。 */
   const loadStats = useCallback(async () => {
     const res = await api.getReviewStats();
     setStats(res.stats);

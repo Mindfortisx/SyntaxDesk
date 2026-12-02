@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  Compass,
   Database,
+  Download,
+  FolderOpen,
+  HardDrive,
+  History,
   Keyboard,
   Loader2,
+  Lock,
   PlugZap,
+  RefreshCw,
   RotateCcw,
   Save,
+  ShieldAlert,
+  ShieldCheck,
+  Upload,
   Volume2,
   X,
 } from 'lucide-react';
@@ -24,9 +34,16 @@ import type {
   LLMProvider,
   MasteredWordItem,
   OcrMode,
+  StorageInfo,
   VocabFilterLevel,
 } from '../../shared/types.js';
 import { api } from '../api.js';
+import {
+  applyLlmPresetToForm,
+  isLocalLlmConfigured,
+  LLM_PRESETS,
+  type LlmPreset,
+} from '../constants/llmPresets.js';
 import { useSpeech } from '../hooks/useSpeech.js';
 
 interface SettingsViewProps {
@@ -35,6 +52,7 @@ interface SettingsViewProps {
   platform?: string;
   onSaveSettings: (partial: Partial<AppSettings>) => Promise<void>;
   onRefreshDictStats: () => Promise<void>;
+  onOpenOnboarding?: () => void;
 }
 
 const ANALYSIS_MODES: Array<{
@@ -76,15 +94,20 @@ export function SettingsView({
   platform,
   onSaveSettings,
   onRefreshDictStats,
+  onOpenOnboarding,
 }: SettingsViewProps) {
   const activePlatform =
     platform || (typeof window !== 'undefined' ? window.syntaxdeskDesktop?.platform : '') || '';
   const isMacPlatform = !activePlatform || activePlatform === 'darwin';
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.syntaxdeskDesktop?.isElectron);
   const [form, setForm] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [ollamaLoading, setOllamaLoading] = useState(false);
+  const [ollamaNotice, setOllamaNotice] = useState<string | null>(null);
   const [dictLoading, setDictLoading] = useState(false);
   const [dictMsg, setDictMsg] = useState<string | null>(null);
   const [mastered, setMastered] = useState<MasteredWordItem[]>([]);
@@ -95,6 +118,19 @@ export function SettingsView({
   const [shortcutSaving, setShortcutSaving] = useState(false);
   const [shortcutNotice, setShortcutNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+  const [targetDirInput, setTargetDirInput] = useState('');
+  const [switchMode, setSwitchMode] = useState<'migrate' | 'attach'>('migrate');
+  const [switchBusy, setSwitchBusy] = useState(false);
+  const [exportEncrypted, setExportEncrypted] = useState(true);
+  const [exportPassphrase, setExportPassphrase] = useState('');
+  const [exportPassConfirm, setExportPassConfirm] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [importPassphrase, setImportPassphrase] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
+  const [storageFeedback, setStorageFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const importFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const lastSyncedSettingsRef = useRef<AppSettings>(settings);
   const recordingBoxRef = useRef<HTMLDivElement | null>(null);
@@ -199,8 +235,20 @@ export function SettingsView({
     api.listMastered().then((res) => setMastered(res.words)).catch(() => {});
   };
 
+  /** 拉取当前数据库存放路径、加密状态与每日自动快照清单。 */
+  const loadStorageInfo = useCallback(() => {
+    api
+      .getStorageInfo()
+      .then((info) => {
+        setStorageInfo(info);
+        setTargetDirInput((prev) => prev || info.dataDir);
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     loadMastered();
+    loadStorageInfo();
     api
       .getTtsVoices()
       .then((res) => {
@@ -208,7 +256,7 @@ export function SettingsView({
         setCloudVoices(res.cloudVoices);
       })
       .catch(() => {});
-  }, []);
+  }, [loadStorageInfo]);
 
   /** 提交保存完整设置表单到本地 SQLite。 */
   const handleSave = async (e: React.FormEvent) => {
@@ -268,6 +316,201 @@ export function SettingsView({
     await api.removeMastered(lemma);
     loadMastered();
   };
+
+  /** 一键应用常用大模型预设并针对 Ollama 自动探测本机已安装模型。 */
+  const handleApplyPreset = async (preset: LlmPreset) => {
+    const next = applyLlmPresetToForm(form, preset);
+    setForm(next);
+    setTestResult(null);
+    setOllamaNotice(null);
+    if (preset.isOllama) {
+      await handleDetectOllama(next.openaiBaseUrl, next);
+    }
+  };
+
+  /** 探测本机运行中的 Ollama 已安装模型列表。 */
+  const handleDetectOllama = async (baseUrl?: string, baseForm?: AppSettings) => {
+    setOllamaLoading(true);
+    setOllamaNotice(null);
+    try {
+      const res = await api.getOllamaModels(baseUrl ?? form.openaiBaseUrl);
+      if (res.ok && res.models.length > 0) {
+        setOllamaModels(res.models);
+        const target = baseForm ?? form;
+        setForm({ ...target, openaiModel: res.models[0] });
+        setOllamaNotice(`已发现 ${res.models.length} 个本机 Ollama 模型`);
+      } else {
+        setOllamaModels([]);
+        setOllamaNotice(res.error || '未检测到运行中的 Ollama 模型');
+      }
+    } catch {
+      setOllamaNotice('探测 Ollama 失败，也可直接手动填写模型名');
+    } finally {
+      setOllamaLoading(false);
+    }
+  };
+
+  /** 桌面端打开系统文件夹选择对话框填入数据库新存放路径。 */
+  const handlePickDirectory = async () => {
+    const picked = await window.syntaxdeskDesktop?.selectDirectory?.(storageInfo?.dataDir);
+    if (picked) setTargetDirInput(picked);
+  };
+
+  /** 执行数据库目录切换并在成功后触发重启生效。 */
+  const handleSwitchDirectory = async () => {
+    if (!targetDirInput.trim()) {
+      setStorageFeedback({ ok: false, text: '请先选择或填写目标存储目录。' });
+      return;
+    }
+    setSwitchBusy(true);
+    setStorageFeedback(null);
+    try {
+      const res = await api.switchStorageDir(targetDirInput.trim(), switchMode);
+      setStorageFeedback({ ok: true, text: res.message });
+      if (isDesktop && window.syntaxdeskDesktop?.relaunchApp) {
+        window.setTimeout(() => {
+          void window.syntaxdeskDesktop?.relaunchApp?.();
+        }, 900);
+      }
+    } catch (err) {
+      setStorageFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : '切换数据库目录失败',
+      });
+    } finally {
+      setSwitchBusy(false);
+    }
+  };
+
+  /** 导出脱敏加密 (.sdbackup) 或显式二次确认后的明文 (.db) 备份文件。 */
+  const handleExportBackup = async () => {
+    setStorageFeedback(null);
+    if (exportEncrypted) {
+      if (exportPassphrase.trim().length < 6) {
+        setStorageFeedback({ ok: false, text: '加密口令不能少于 6 位，请妥善保管口令以便跨电脑导入恢复。' });
+        return;
+      }
+      if (exportPassphrase !== exportPassConfirm) {
+        setStorageFeedback({ ok: false, text: '两次输入的加密口令不一致。' });
+        return;
+      }
+    } else {
+      const confirmed = window.confirm(
+        '确认导出未加密的明文 .db 备份吗？（明文备份虽已剔除 API Key，但任何拿到该文件的人都能查看文章与笔记内容，建议优先使用口令加密）'
+      );
+      if (!confirmed) return;
+    }
+
+    setExportBusy(true);
+    try {
+      if (isDesktop && window.syntaxdeskDesktop?.saveBackupFile) {
+        const day = new Date().toISOString().slice(0, 10);
+        const defaultName = exportEncrypted
+          ? `SyntaxDesk-Backup-${day}.sdbackup`
+          : `SyntaxDesk-Backup-${day}.db`;
+        const savePath = await window.syntaxdeskDesktop.saveBackupFile(defaultName, exportEncrypted);
+        if (!savePath) {
+          setExportBusy(false);
+          return;
+        }
+        const res = await api.exportBackupToPath({
+          encrypted: exportEncrypted,
+          passphrase: exportEncrypted ? exportPassphrase : undefined,
+          targetPath: savePath,
+        });
+        setStorageFeedback({
+          ok: true,
+          text: `备份已保存至 ${res.filePath}（已自动剔除 API 密钥）`,
+        });
+      } else {
+        await api.downloadBackup({
+          encrypted: exportEncrypted,
+          passphrase: exportEncrypted ? exportPassphrase : undefined,
+        });
+        setStorageFeedback({ ok: true, text: '已生成脱敏备份并触发下载。' });
+      }
+      setExportPassphrase('');
+      setExportPassConfirm('');
+    } catch (err) {
+      setStorageFeedback({ ok: false, text: err instanceof Error ? err.message : '导出备份失败' });
+    } finally {
+      setExportBusy(false);
+    }
+  };
+
+  /** 导入 .sdbackup 或 .db 备份文件恢复，导入前自动保留本地回滚快照并触发重启/刷新。 */
+  const handleImportBackupDesktop = async () => {
+    const filePath = await window.syntaxdeskDesktop?.selectBackupFile?.();
+    if (!filePath) return;
+    if (filePath.toLowerCase().endsWith('.sdbackup') && !importPassphrase.trim()) {
+      setStorageFeedback({ ok: false, text: '请在下方先输入该 .sdbackup 备份的解密口令，再点击选择导入。' });
+      return;
+    }
+    setImportBusy(true);
+    setStorageFeedback(null);
+    try {
+      const res = await api.importBackupFromPath(filePath, importPassphrase || undefined);
+      setStorageFeedback({ ok: true, text: res.message });
+      setImportPassphrase('');
+      if (window.syntaxdeskDesktop?.relaunchApp) {
+        window.setTimeout(() => {
+          void window.syntaxdeskDesktop?.relaunchApp?.();
+        }, 1100);
+      }
+    } catch (err) {
+      setStorageFeedback({ ok: false, text: err instanceof Error ? err.message : '导入备份失败' });
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  /** Web 端上传 .sdbackup / .db 备份文件并恢复。 */
+  const handleImportBackupUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.name.toLowerCase().endsWith('.sdbackup') && !importPassphrase.trim()) {
+      setStorageFeedback({ ok: false, text: '请先输入解密口令，再选择 .sdbackup 文件上传恢复。' });
+      return;
+    }
+    setImportBusy(true);
+    setStorageFeedback(null);
+    try {
+      const res = await api.importBackupUpload(file, importPassphrase || undefined);
+      setStorageFeedback({ ok: true, text: `${res.message}（即将刷新页面加载新库）` });
+      setImportPassphrase('');
+      window.setTimeout(() => window.location.reload(), 1100);
+    } catch (err) {
+      setStorageFeedback({ ok: false, text: err instanceof Error ? err.message : '导入备份失败' });
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  /** 从指定的每日自动快照一键回滚数据库。 */
+  const handleRestoreAuto = async (fileName: string) => {
+    const ok = window.confirm(`确认将数据库回滚到自动快照 ${fileName} 吗？回滚前会自动保留当前状态备份。`);
+    if (!ok) return;
+    setImportBusy(true);
+    setStorageFeedback(null);
+    try {
+      const res = await api.restoreAutoBackup(fileName);
+      setStorageFeedback({ ok: true, text: res.message });
+      if (isDesktop && window.syntaxdeskDesktop?.relaunchApp) {
+        window.setTimeout(() => {
+          void window.syntaxdeskDesktop?.relaunchApp?.();
+        }, 1100);
+      } else {
+        window.setTimeout(() => window.location.reload(), 1100);
+      }
+    } catch (err) {
+      setStorageFeedback({ ok: false, text: err instanceof Error ? err.message : '快照回滚失败' });
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
+  const isLocalModel = isLocalLlmConfigured(form);
 
   return (
     <div className="mx-auto max-w-4xl space-y-6 px-6 py-8">
@@ -475,6 +718,30 @@ export function SettingsView({
             </button>
           </div>
 
+          <div className="mb-3 flex flex-wrap gap-1.5">
+            {LLM_PRESETS.map((preset) => {
+              const matched =
+                preset.provider === form.llmProvider &&
+                (preset.provider === 'gemini' || form.openaiBaseUrl.trim() === preset.baseUrl);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => void handleApplyPreset(preset)}
+                  title={preset.hint}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                    matched
+                      ? 'border-amber-500 bg-amber-50 text-amber-900'
+                      : 'border-stone-200 bg-stone-50 text-stone-700 hover:border-stone-400'
+                  }`}
+                >
+                  <span>{preset.label}</span>
+                  <span className="text-[10px] opacity-70">· {preset.badge}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="mb-4 flex gap-2">
             {[
               { id: 'openai_compat' as LLMProvider, label: 'OpenAI 兼容接口' },
@@ -496,37 +763,67 @@ export function SettingsView({
           </div>
 
           {form.llmProvider === 'openai_compat' ? (
-            <div className="grid gap-3 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">Base URL</label>
-                <input
-                  type="text"
-                  value={form.openaiBaseUrl}
-                  onChange={(e) => setForm({ ...form, openaiBaseUrl: e.target.value })}
-                  placeholder="https://api.deepseek.com/v1"
-                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
-                />
+            <div className="space-y-2">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700">Base URL</label>
+                  <input
+                    type="text"
+                    value={form.openaiBaseUrl}
+                    onChange={(e) => setForm({ ...form, openaiBaseUrl: e.target.value })}
+                    placeholder="https://api.deepseek.com/v1"
+                    className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="text-xs font-medium text-stone-700">Model 名称</label>
+                    <button
+                      type="button"
+                      onClick={() => void handleDetectOllama()}
+                      disabled={ollamaLoading}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 hover:underline"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${ollamaLoading ? 'animate-spin' : ''}`} />
+                      探测本机 Ollama
+                    </button>
+                  </div>
+                  {ollamaModels.length > 0 && isLocalModel ? (
+                    <select
+                      value={form.openaiModel}
+                      onChange={(e) => setForm({ ...form, openaiModel: e.target.value })}
+                      className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                    >
+                      {ollamaModels.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      value={form.openaiModel}
+                      onChange={(e) => setForm({ ...form, openaiModel: e.target.value })}
+                      placeholder={isLocalModel ? 'qwen2.5:7b' : 'deepseek-chat'}
+                      className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
+                    />
+                  )}
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-stone-700">
+                    API Key {isLocalModel && <span className="text-emerald-700">（本机模型免填）</span>}
+                  </label>
+                  <input
+                    type="password"
+                    value={form.openaiApiKey}
+                    onChange={(e) => setForm({ ...form, openaiApiKey: e.target.value })}
+                    placeholder={isLocalModel ? '本机大模型可留空' : 'sk-...'}
+                    className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">Model 名称</label>
-                <input
-                  type="text"
-                  value={form.openaiModel}
-                  onChange={(e) => setForm({ ...form, openaiModel: e.target.value })}
-                  placeholder="deepseek-chat"
-                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">API Key</label>
-                <input
-                  type="password"
-                  value={form.openaiApiKey}
-                  onChange={(e) => setForm({ ...form, openaiApiKey: e.target.value })}
-                  placeholder="sk-..."
-                  className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
-                />
-              </div>
+              {ollamaNotice && <p className="text-[11px] text-amber-800">{ollamaNotice}</p>}
             </div>
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
@@ -768,6 +1065,282 @@ export function SettingsView({
         </div>
         {dictMsg && <p className="mt-3 text-xs text-emerald-700">{dictMsg}</p>}
       </section>
+
+      {/* 7. Database Storage Location & Encrypted Backup / Recovery */}
+      <section className="space-y-5 rounded-2xl border border-stone-200 bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-stone-900 text-amber-400">
+              <HardDrive className="h-5 w-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-semibold text-stone-900">7. 数据库存储地址与安全备份</h3>
+              <p className="text-xs text-stone-500">
+                全量数据存本机 SQLite（暂未接入云同步）；支持更换路径、口令加密导出导入与每日自动快照回滚
+              </p>
+            </div>
+          </div>
+
+          {storageInfo && (
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                storageInfo.secretStorage.available
+                  ? 'bg-emerald-50 text-emerald-800'
+                  : 'bg-amber-50 text-amber-800'
+              }`}
+            >
+              {storageInfo.secretStorage.available ? (
+                <>
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  密钥已受系统钥匙串加密保护
+                </>
+              ) : (
+                <>
+                  <Lock className="h-3.5 w-3.5" />
+                  本机权限收敛保护（0700/0600）
+                </>
+              )}
+            </span>
+          )}
+        </div>
+
+        {storageInfo?.secretStorage.keyDecryptFailed && (
+          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              检测到当前数据库内含另一台电脑系统钥匙串加密的 API Key，为防止泄露已自动安全置空，请重新填入您的 API Key 并保存。
+            </span>
+          </div>
+        )}
+
+        {/* 存储目录展示与更改 */}
+        <div className="rounded-xl border border-stone-200 bg-stone-50/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="min-w-0 flex-1">
+              <div className="font-medium text-stone-700">当前数据库路径</div>
+              <div className="mt-0.5 truncate font-mono text-[11px] text-stone-600">
+                {storageInfo?.dbPath || '读取中...'}（
+                {storageInfo ? `${(storageInfo.dbSizeBytes / 1024 / 1024).toFixed(2)} MB` : '--'}）
+              </div>
+            </div>
+            {isDesktop && storageInfo?.dataDir && (
+              <button
+                type="button"
+                onClick={() => void window.syntaxdeskDesktop?.openInFolder?.(storageInfo.dataDir)}
+                className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                打开所在目录
+              </button>
+            )}
+          </div>
+
+          {storageInfo?.canSwitchDir ? (
+            <div className="space-y-2.5 border-t border-stone-200 pt-3">
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="text"
+                  value={targetDirInput}
+                  onChange={(e) => setTargetDirInput(e.target.value)}
+                  placeholder="输入或选择新的绝对目录路径"
+                  className="min-w-[240px] flex-1 rounded-lg border border-stone-300 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-amber-500"
+                />
+                {isDesktop && (
+                  <button
+                    type="button"
+                    onClick={() => void handlePickDirectory()}
+                    className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                  >
+                    选择文件夹
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-4 text-xs text-stone-700">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="switchMode"
+                      checked={switchMode === 'migrate'}
+                      onChange={() => setSwitchMode('migrate')}
+                    />
+                    迁移当前库到新目录（保留原文件）
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="switchMode"
+                      checked={switchMode === 'attach'}
+                      onChange={() => setSwitchMode('attach')}
+                    />
+                    直接挂载新目录已有库
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  disabled={switchBusy}
+                  onClick={() => void handleSwitchDirectory()}
+                  className="rounded-lg bg-stone-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-60"
+                >
+                  {switchBusy ? '处理中...' : '应用目录切换并重启'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p className="text-[11px] text-stone-500">
+              当前处于命令行/Web 开发模式（目录由启动环境决定，打包桌面端可直接通过界面切换数据库目录并自动重启生效）。
+            </p>
+          )}
+        </div>
+
+        {/* 手动导出与跨机导入 */}
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="rounded-xl border border-stone-200 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-stone-900">导出防盗加密备份</span>
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-stone-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={exportEncrypted}
+                  onChange={(e) => setExportEncrypted(e.target.checked)}
+                />
+                AES-256 口令加密（推荐）
+              </label>
+            </div>
+            <p className="text-[11px] leading-relaxed text-stone-500">
+              {exportEncrypted
+                ? '导出 .sdbackup 加密文件并自动剔除 API Key，换电脑输入同一口令即可解密恢复。'
+                : '警告：脱敏 .db 虽不含 API Key，但无口令保护，请勿上传公网网盘。'}
+            </p>
+            {exportEncrypted && (
+              <div className="grid gap-2">
+                <input
+                  type="password"
+                  value={exportPassphrase}
+                  onChange={(e) => setExportPassphrase(e.target.value)}
+                  placeholder="设置备份口令（至少 6 位，请牢记）"
+                  className="rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                />
+                <input
+                  type="password"
+                  value={exportPassConfirm}
+                  onChange={(e) => setExportPassConfirm(e.target.value)}
+                  placeholder="再次确认备份口令"
+                  className="rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                />
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={exportBusy}
+              onClick={() => void handleExportBackup()}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-2 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-60"
+            >
+              {exportBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+              {exportEncrypted ? '导出加密备份 (.sdbackup)' : '导出脱敏数据库 (.db)'}
+            </button>
+          </div>
+
+          <div className="rounded-xl border border-stone-200 p-4 space-y-3">
+            <div className="text-xs font-semibold text-stone-900">导入备份恢复数据</div>
+            <p className="text-[11px] leading-relaxed text-stone-500">
+              支持在其他电脑导出的 .sdbackup（需输入导出时设置的口令）或 .db 文件；覆盖前会自动备份当前库以防误操作。
+            </p>
+            <input
+              type="password"
+              value={importPassphrase}
+              onChange={(e) => setImportPassphrase(e.target.value)}
+              placeholder="如导入 .sdbackup 请先输入解密口令"
+              className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+            />
+            <input
+              ref={importFileInputRef}
+              type="file"
+              accept=".sdbackup,.db"
+              onChange={(e) => void handleImportBackupUpload(e)}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={importBusy}
+              onClick={() => {
+                if (isDesktop && window.syntaxdeskDesktop?.selectBackupFile) {
+                  void handleImportBackupDesktop();
+                } else {
+                  importFileInputRef.current?.click();
+                }
+              }}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-medium text-stone-800 hover:bg-stone-100 disabled:opacity-60"
+            >
+              {importBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+              选择备份文件并恢复
+            </button>
+          </div>
+        </div>
+
+        {/* 每日自动静默快照 */}
+        <div className="rounded-xl border border-stone-200 p-4 space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-stone-900">
+              <History className="h-3.5 w-3.5 text-amber-600" />
+              每日自动静默快照（本地滚动保留最近 7 份，已自动剔除 API 密钥）
+            </span>
+          </div>
+          {!storageInfo || storageInfo.autoBackups.length === 0 ? (
+            <p className="text-[11px] text-stone-400">暂无自动快照（系统将在后台自动生成当日快照）。</p>
+          ) : (
+            <div className="divide-y divide-stone-100">
+              {storageInfo.autoBackups.map((item) => (
+                <div key={item.fileName} className="flex items-center justify-between py-1.5 text-xs">
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono text-stone-800">{item.fileName}</span>
+                    <span className="text-[11px] text-stone-500">
+                      {(item.sizeBytes / 1024).toFixed(1)} KB
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={importBusy}
+                    onClick={() => void handleRestoreAuto(item.fileName)}
+                    className="rounded-md border border-stone-200 px-2 py-0.5 text-[11px] font-medium text-stone-700 hover:border-amber-400 hover:bg-amber-50 hover:text-amber-900"
+                  >
+                    回滚到此快照
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {storageFeedback && (
+          <div
+            className={`rounded-xl px-3.5 py-2 text-xs ${
+              storageFeedback.ok ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-700'
+            }`}
+          >
+            {storageFeedback.text}
+          </div>
+        )}
+      </section>
+
+      {onOpenOnboarding && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-5">
+          <div>
+            <h3 className="text-sm font-semibold text-stone-900">新手快速上手向导</h3>
+            <p className="text-xs text-stone-500">
+              随时重新打开 3 步指引：一键预设大模型、准备离线词库或体验示范文章。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenOnboarding}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2 text-xs font-medium text-stone-800 hover:bg-stone-100"
+          >
+            <Compass className="h-4 w-4 text-amber-600" />
+            打开新手指南
+          </button>
+        </section>
+      )}
 
       {/* Mastered Words Management */}
       <section className="rounded-2xl border border-stone-200 bg-white p-6">

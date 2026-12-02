@@ -1,26 +1,48 @@
-import { useCallback, useEffect, useState } from 'react';
-import { BookMarked, BookOpenCheck, Globe, Library, NotebookPen, Settings } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  BookMarked,
+  BookOpenCheck,
+  Compass,
+  Globe,
+  Library,
+  NotebookPen,
+  Settings,
+} from 'lucide-react';
 import type {
+  AppNavTab,
   AppSettings,
   DictStats,
+  DocWebPoint,
   DocumentDetail,
   DocumentSummary,
   NoteItem,
+  WebScrollPoint,
 } from '../shared/types.js';
 import { api } from './api.js';
 import { BookmarksView } from './components/BookmarksView.js';
 import { LibraryView } from './components/LibraryView.js';
 import { NotesLibraryView } from './components/NotesLibraryView.js';
+import { OnboardingModal } from './components/OnboardingModal.js';
 import { ReaderView } from './components/ReaderView.js';
 import { SettingsView } from './components/SettingsView.js';
 import { WebBrowserReader } from './components/WebBrowserReader.js';
 
-type NavTab = 'library' | 'reader' | 'web' | 'notes' | 'bookmarks' | 'settings';
+/** 去掉网页网址末尾的 #hash 锚点片段，用于客户端去重统计已读网页数。 */
+function normalizeWebVisitUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    const idx = url.indexOf('#');
+    return idx >= 0 ? url.slice(0, idx) : url;
+  }
+}
 
-/** SyntaxDesk 顶层应用组件：管理全局导航、书架数据、阅读器状态与全局设置。 */
+/** SyntaxDesk 顶层应用组件：管理全局导航、阅读记忆恢复、新手向导、书架数据与全局设置。 */
 export function App() {
   const isDesktop = typeof window !== 'undefined' && Boolean(window.syntaxdeskDesktop?.isElectron);
-  const [tab, setTab] = useState<NavTab>('library');
+  const [tab, setTab] = useState<AppNavTab>('library');
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [activeDoc, setActiveDoc] = useState<DocumentDetail | null>(null);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
@@ -28,6 +50,10 @@ export function App() {
     url: '',
     linkedDoc: null,
   });
+  const [webScrollMap, setWebScrollMap] = useState<Record<string, WebScrollPoint>>({});
+  const [docWebMap, setDocWebMap] = useState<Record<string, DocWebPoint>>({});
+  const docWebMapRef = useRef<Record<string, DocWebPoint>>({});
+  docWebMapRef.current = docWebMap;
   const [focusSentenceId, setFocusSentenceId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [serverPlatform, setServerPlatform] = useState<string>('');
@@ -37,12 +63,18 @@ export function App() {
     taggedCount: 0,
     source: 'empty',
   });
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [sessionReady, setSessionReady] = useState(false);
+  const onboardingCheckedRef = useRef(false);
 
+  /** 拉取书架中的所有文档摘要列表。 */
   const refreshDocuments = useCallback(async () => {
     const res = await api.listDocuments();
     setDocuments(res.documents);
+    return res.documents;
   }, []);
 
+  /** 刷新工作台配置、本地词典统计与服务器平台标识。 */
   const refreshSettings = useCallback(async () => {
     const res = await api.getSettings();
     setSettings(res.settings);
@@ -50,8 +82,10 @@ export function App() {
     if (res.platform) {
       setServerPlatform(res.platform);
     }
+    return res.settings;
   }, []);
 
+  /** 刷新顶栏显示今日待复习卡片徽标数量。 */
   const refreshDueCount = useCallback(async () => {
     try {
       const { stats } = await api.getReviewStats();
@@ -79,7 +113,12 @@ export function App() {
         document.sourceType === 'url' &&
         /^https?:\/\//i.test(document.sourceRef)
       ) {
-        setWebSession({ url: document.sourceRef, linkedDoc: document });
+        const savedPoint = docWebMapRef.current[document.id];
+        const targetUrl =
+          savedPoint?.url && /^https?:\/\//i.test(savedPoint.url)
+            ? savedPoint.url
+            : document.sourceRef;
+        setWebSession({ url: targetUrl, linkedDoc: document });
         setActiveDoc(document);
         setTab('web');
         return;
@@ -93,17 +132,82 @@ export function App() {
   );
 
   useEffect(() => {
-    refreshDocuments();
-    refreshSettings();
-    refreshDueCount();
-
     const docParam = new URLSearchParams(window.location.search).get('doc');
     if (docParam) {
       const cleanUrl = window.location.pathname + window.location.hash;
       window.history.replaceState({}, '', cleanUrl);
-      openDocument(docParam).catch(() => {});
     }
-  }, [refreshDocuments, refreshSettings, refreshDueCount, openDocument]);
+
+    Promise.all([refreshDocuments(), refreshSettings(), api.getReadingSession().catch(() => null)])
+      .then(async ([docs, loadedSettings, sessionRes]) => {
+        if (loadedSettings && !onboardingCheckedRef.current) {
+          onboardingCheckedRef.current = true;
+          if (!loadedSettings.onboardingCompleted) {
+            setShowOnboarding(true);
+          }
+        }
+        if (sessionRes?.session?.webScrollMap) {
+          setWebScrollMap(sessionRes.session.webScrollMap);
+        }
+        if (sessionRes?.session?.docWebMap) {
+          docWebMapRef.current = sessionRes.session.docWebMap;
+          setDocWebMap(sessionRes.session.docWebMap);
+        }
+
+        if (docParam) {
+          await openDocument(docParam).catch(() => {});
+          return;
+        }
+
+        const sess = sessionRes?.session;
+        if (sess?.tab === 'reader' && sess.documentId && docs.some((d) => d.id === sess.documentId)) {
+          await openDocument(sess.documentId).catch(() => {});
+        } else if (isDesktop && sess?.tab === 'web' && sess.webUrl && /^https?:\/\//i.test(sess.webUrl)) {
+          const matchedDoc = docs.find((d) => {
+            if (d.sourceType !== 'url') return false;
+            if (d.sourceRef === sess.webUrl) return true;
+            return sessionRes?.session?.docWebMap?.[d.id]?.url === sess.webUrl;
+          });
+          if (matchedDoc) {
+            await openDocument(matchedDoc.id).catch(() => {});
+          } else {
+            setWebSession({ url: sess.webUrl, linkedDoc: null });
+            setTab('web');
+          }
+        }
+      })
+      .finally(() => {
+        setSessionReady(true);
+      });
+
+    void refreshDueCount();
+  }, [isDesktop, refreshDocuments, refreshSettings, refreshDueCount, openDocument]);
+
+  // 会话就绪后，持续将当前阅读标签、文章 ID 或网页地址同步至 SQLite 供重启直达恢复
+  useEffect(() => {
+    if (!sessionReady) return;
+    api
+      .saveReadingSession({
+        tab,
+        documentId: activeDoc?.id ?? null,
+        webUrl: webSession.url,
+      })
+      .catch(() => {});
+  }, [sessionReady, tab, activeDoc?.id, webSession.url]);
+
+  useEffect(() => {
+    /** 应用退出前抢存当前所处页面与文档会话位置。 */
+    const onBeforeUnload = () => {
+      if (!sessionReady) return;
+      void api.saveReadingSessionKeepalive({
+        tab,
+        documentId: activeDoc?.id ?? null,
+        webUrl: webSession.url,
+      });
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [sessionReady, tab, activeDoc?.id, webSession.url]);
 
   /** 持久化更新全局设置并同步到顶部状态。 */
   const handleSaveSettings = async (partial: Partial<AppSettings>) => {
@@ -121,6 +225,13 @@ export function App() {
   const handleDocumentDeleted = useCallback((deletedId: string, deletedSourceRef?: string) => {
     setActiveDoc((prev) => (prev?.id === deletedId ? null : prev));
     setTab((prevTab) => (prevTab === 'reader' ? 'library' : prevTab));
+    setDocWebMap((prev) => {
+      if (!(deletedId in prev)) return prev;
+      const next = { ...prev };
+      delete next[deletedId];
+      docWebMapRef.current = next;
+      return next;
+    });
     setWebSession((prev) => {
       const matchedDoc = prev.linkedDoc?.id === deletedId;
       const matchedUrl =
@@ -132,11 +243,13 @@ export function App() {
     });
   }, []);
 
+  /** 切换至全局笔记库并聚焦到指定笔记 ID。 */
   const handleOpenNotesLibrary = useCallback((noteId?: string) => {
     setActiveNoteId(noteId ?? null);
     setTab('notes');
   }, []);
 
+  /** 从全局笔记回跳至原英文文章或原网页伴读来源。 */
   const handleJumpToNoteSource = useCallback(
     async (note: NoteItem) => {
       if (note.documentId && !note.documentId.startsWith('web:')) {
@@ -162,6 +275,91 @@ export function App() {
     [isDesktop, openDocument]
   );
 
+  /** 记录原网页伴读的当前网址滚动位置到本地及会话记忆表。 */
+  const handleWebScrollSave = useCallback((url: string, scrollY: number, scrollRatio: number) => {
+    const now = new Date().toISOString();
+    setWebScrollMap((prev) => ({
+      ...prev,
+      [url]: { scrollY, scrollRatio, updatedAt: now },
+    }));
+    api
+      .saveReadingSession({
+        tab: 'web',
+        webUrl: url,
+        webScrollUpdate: { url, scrollY, scrollRatio },
+      })
+      .catch(() => {});
+  }, []);
+
+  /** 记录书架网页文档最近访问的子页面 URL、标题、已读页集合、整站估算页数与滚动记忆点。 */
+  const handleDocWebUpdate = useCallback(
+    (
+      documentId: string,
+      url: string,
+      scrollY: number,
+      scrollRatio: number,
+      pageTitle?: string,
+      totalPages?: number
+    ) => {
+      if (!documentId || !/^https?:\/\//i.test(url)) return;
+      const now = new Date().toISOString();
+      const normalizedUrl = normalizeWebVisitUrl(url);
+      const cleanTitle = typeof pageTitle === 'string' ? pageTitle.trim().slice(0, 200) : '';
+      const cleanTotalPages =
+        typeof totalPages === 'number' && Number.isFinite(totalPages) && totalPages >= 2
+          ? Math.min(5000, Math.round(totalPages))
+          : 0;
+      setDocWebMap((prev) => {
+        const prevDoc = prev[documentId];
+        const visitedSet = new Set<string>(
+          prevDoc?.visitedUrls && prevDoc.visitedUrls.length > 0
+            ? prevDoc.visitedUrls
+            : prevDoc?.url
+              ? [normalizeWebVisitUrl(prevDoc.url)]
+              : []
+        );
+        visitedSet.add(normalizedUrl);
+        const samePage = prevDoc ? normalizeWebVisitUrl(prevDoc.url) === normalizedUrl : false;
+        const nextTitle = cleanTitle || (samePage ? prevDoc?.pageTitle || '' : '');
+        const nextTotalPages = Math.max(prevDoc?.totalPages ?? 0, cleanTotalPages);
+        const point: DocWebPoint = {
+          url,
+          scrollY,
+          scrollRatio,
+          ...(nextTitle ? { pageTitle: nextTitle } : {}),
+          visitedUrls: Array.from(visitedSet).slice(-200),
+          ...(nextTotalPages >= 2 ? { totalPages: nextTotalPages } : {}),
+          updatedAt: now,
+        };
+        const next = { ...prev, [documentId]: point };
+        docWebMapRef.current = next;
+        return next;
+      });
+      api
+        .saveReadingSession({
+          docWebUpdate: {
+            documentId,
+            url,
+            scrollY,
+            scrollRatio,
+            pageTitle: cleanTitle || undefined,
+            totalPages: cleanTotalPages >= 2 ? cleanTotalPages : undefined,
+          },
+        })
+        .catch(() => {});
+    },
+    []
+  );
+
+  /** 打开内置示范精读文章（若用户未删除则直接打开）。 */
+  const handleOpenSampleDocument = useCallback(async () => {
+    const docs = documents.length > 0 ? documents : await refreshDocuments();
+    const target = docs.find((d) => d.id === 'sample-deep-reading') ?? docs[0];
+    if (target) {
+      await openDocument(target.id);
+    }
+  }, [documents, refreshDocuments, openDocument]);
+
   return (
     <div className="min-h-screen bg-[#faf7f2] text-stone-900">
       {/* Global Top Bar */}
@@ -172,9 +370,11 @@ export function App() {
             onClick={() => setTab('library')}
             className="flex items-center gap-2 text-left"
           >
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-stone-900 text-amber-400">
-              <BookOpenCheck className="h-4 w-4" />
-            </div>
+            <img
+              src="/favicon.svg"
+              alt="SyntaxDesk"
+              className="h-7 w-7 rounded-lg shadow-xs ring-1 ring-stone-200/80"
+            />
             <span className="text-base font-bold tracking-tight text-stone-900">SyntaxDesk</span>
             <span className="hidden rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 sm:inline">
               技术·学术英文精读
@@ -267,7 +467,7 @@ export function App() {
           </nav>
         </div>
 
-        <div className="hidden items-center gap-3 text-[11px] text-stone-500 md:flex">
+        <div className="hidden items-center gap-2.5 text-[11px] text-stone-500 md:flex">
           <span>本地词典：{dictStats.totalCount.toLocaleString()} 词</span>
           {settings && (
             <span className="rounded-md bg-stone-100 px-2 py-0.5 text-stone-600">
@@ -276,6 +476,14 @@ export function App() {
                 : `${settings.openaiModel}`}
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setShowOnboarding(true)}
+            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-stone-50 px-2 py-1 text-[11px] font-medium text-stone-700 hover:border-amber-400 hover:bg-amber-50 hover:text-amber-900"
+          >
+            <Compass className="h-3 w-3 text-amber-600" />
+            新手指南
+          </button>
         </div>
       </header>
 
@@ -283,8 +491,11 @@ export function App() {
       {tab === 'library' && (
         <LibraryView
           documents={documents}
+          docWebMap={docWebMap}
           onOpenDocument={(id) => openDocument(id)}
-          onRefreshDocuments={refreshDocuments}
+          onRefreshDocuments={async () => {
+            await refreshDocuments();
+          }}
           onDocumentUpdated={handleDocumentUpdated}
           onDocumentDeleted={handleDocumentDeleted}
         />
@@ -320,6 +531,15 @@ export function App() {
             initialUrl={webSession.url}
             linkedDoc={webSession.linkedDoc}
             settings={settings}
+            webScrollMap={webScrollMap}
+            docWebPoint={
+              webSession.linkedDoc ? (docWebMap[webSession.linkedDoc.id] ?? null) : null
+            }
+            onWebUrlChange={(nextUrl) =>
+              setWebSession((prev) => ({ ...prev, url: nextUrl }))
+            }
+            onWebScrollSave={handleWebScrollSave}
+            onDocWebUpdate={handleDocWebUpdate}
             onBackToLibrary={() => {
               refreshDocuments();
               setTab('library');
@@ -384,7 +604,24 @@ export function App() {
           dictStats={dictStats}
           platform={serverPlatform}
           onSaveSettings={handleSaveSettings}
-          onRefreshDictStats={refreshSettings}
+          onRefreshDictStats={async () => {
+            await refreshSettings();
+          }}
+          onOpenOnboarding={() => setShowOnboarding(true)}
+        />
+      )}
+
+      {settings && (
+        <OnboardingModal
+          open={showOnboarding}
+          settings={settings}
+          dictStats={dictStats}
+          onSaveSettings={handleSaveSettings}
+          onRefreshDictStats={async () => {
+            await refreshSettings();
+          }}
+          onOpenSampleDocument={handleOpenSampleDocument}
+          onClose={() => setShowOnboarding(false)}
         />
       )}
     </div>

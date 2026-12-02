@@ -42,6 +42,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
   voiceRef.current = selectedVoiceURI;
   settingsRef.current = settings;
 
+  /** 判断当前设置是否应当使用神经语音引擎并返回对应引擎名。 */
   const shouldUseNeural = useCallback((): 'edge' | 'cloud_openai' | null => {
     const s = settingsRef.current;
     if (!s) return null;
@@ -92,6 +93,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
     };
   }, []);
 
+  /** 暂停当前音频播放并释放临时 ObjectURL 内存。 */
   const cleanupAudio = useCallback(() => {
     if (audioRef.current) {
       audioRef.current.pause();
@@ -106,6 +108,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
     }
   }, []);
 
+  /** 立即停止所有朗读队列并重置播放态与句内高亮。 */
   const stop = useCallback(() => {
     cancelledRef.current = true;
     queueRef.current = [];
@@ -122,6 +125,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
 
   useEffect(() => stop, [stop]);
 
+  /** 根据 URI 或默认英文语种挑选浏览器内置语音合成发音人。 */
   const pickVoice = useCallback((voiceURI: string) => {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
     const all = window.speechSynthesis.getVoices();
@@ -286,6 +290,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
     [fetchAudioBlob, playBlobAudio, playWithBrowserUtterance, shouldUseNeural, stop]
   );
 
+  /** 顺序推进并朗读队列中的下一条英文句子。 */
   const speakNextInQueue = useCallback(() => {
     if (cancelledRef.current) return;
     const item = queueRef.current[indexRef.current];
@@ -374,6 +379,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
     [speakNextInQueue, stop]
   );
 
+  /** 切换当前朗读音频或系统合成器的暂停/继续状态。 */
   const togglePause = useCallback(() => {
     if (!isSpeaking) return;
     if (audioRef.current) {
@@ -397,6 +403,7 @@ export function useSpeech(config?: UseSpeechConfig | number, legacyInitialVoice 
     }
   }, [isSpeaking]);
 
+  /** 实时调节全局语音朗读倍速。 */
   const changeRate = useCallback((nextRate: number) => {
     rateRef.current = nextRate;
     setRate(nextRate);

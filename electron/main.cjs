@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, safeStorage, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -6,6 +6,28 @@ const { pathToFileURL } = require('node:url');
 app.setName('SyntaxDesk');
 
 let embeddedServer = null;
+let serverModuleExports = null;
+let ipcRegistered = false;
+
+/** 解析当前 Electron 持久化存储目录配置文件路径（userData/storage-config.json）。 */
+function getDesktopStorageConfigPath() {
+  return path.join(app.getPath('userData'), 'storage-config.json');
+}
+
+/** 从 storage-config.json 读取有效的自定义数据库目录。 */
+function readDesktopConfiguredDataDir() {
+  const cfgPath = getDesktopStorageConfigPath();
+  if (!fs.existsSync(cfgPath)) return null;
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (raw && typeof raw.dataDir === 'string' && path.isAbsolute(raw.dataDir.trim())) {
+      return path.resolve(raw.dataDir.trim());
+    }
+  } catch {
+    // ignore malformed storage-config.json
+  }
+  return null;
+}
 
 /** 定位打包后后端 ESM 入口路径（优先从 app.asar.unpacked 加载以确保动态导入正常）。 */
 function resolvePackagedServerEntry() {
@@ -17,10 +39,14 @@ function resolvePackagedServerEntry() {
   return rawEntry;
 }
 
-/** 在桌面独立打包模式下启动内嵌 Hono 后端与静态前端托管服务。 */
+/** 在桌面独立打包模式下启动内嵌 Hono 后端与静态前端托管服务，并接入系统钥匙串加密。 */
 async function startEmbeddedBackend() {
+  const defaultDataDir = path.join(app.getPath('userData'), 'data');
+  process.env.SYNTAXDESK_STORAGE_CONFIG_PATH = getDesktopStorageConfigPath();
+  process.env.SYNTAXDESK_DEFAULT_DATA_DIR = defaultDataDir;
+
   if (!process.env.SYNTAXDESK_DATA_DIR && !process.env.DOCSYNTAX_DATA_DIR) {
-    process.env.SYNTAXDESK_DATA_DIR = path.join(app.getPath('userData'), 'data');
+    process.env.SYNTAXDESK_DATA_DIR = readDesktopConfiguredDataDir() || defaultDataDir;
   }
   process.env.SYNTAXDESK_RESOURCES_DIR = app.isPackaged
     ? process.resourcesPath
@@ -28,14 +54,103 @@ async function startEmbeddedBackend() {
   process.env.SYNTAXDESK_CLIENT_DIR = path.join(__dirname, '..', 'dist', 'client');
 
   const serverEntry = resolvePackagedServerEntry();
-  const { startServer } = await import(pathToFileURL(serverEntry).href);
-  embeddedServer = await startServer({
+  const mod = await import(pathToFileURL(serverEntry).href);
+  serverModuleExports = mod;
+
+  if (typeof mod.registerSecretCipher === 'function' && safeStorage.isEncryptionAvailable()) {
+    mod.registerSecretCipher({
+      isAvailable: () => safeStorage.isEncryptionAvailable(),
+      encrypt: (plain) => safeStorage.encryptString(plain).toString('base64'),
+      decrypt: (cipherB64) => safeStorage.decryptString(Buffer.from(cipherB64, 'base64')),
+    });
+  }
+
+  embeddedServer = await mod.startServer({
     host: '127.0.0.1',
     port: Number(process.env.PORT ?? 3001),
     fallbackToRandomPort: true,
     staticDir: process.env.SYNTAXDESK_CLIENT_DIR,
   });
   return embeddedServer.url;
+}
+
+/** 注册桌面端受控文件对话框、目录打开与应用重启 IPC 通道。 */
+function registerDesktopIpcHandlers() {
+  if (ipcRegistered) return;
+  ipcRegistered = true;
+
+  ipcMain.handle('syntaxdesk:select-directory', async (_event, defaultPath) => {
+    const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择数据库存放文件夹',
+      defaultPath: typeof defaultPath === 'string' && fs.existsSync(defaultPath) ? defaultPath : undefined,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('syntaxdesk:save-backup-file', async (_event, defaultName, encrypted) => {
+    const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+    const ext = encrypted ? 'sdbackup' : 'db';
+    const res = await dialog.showSaveDialog(win, {
+      title: encrypted ? '保存加密备份 (.sdbackup)' : '保存脱敏数据库备份 (.db)',
+      defaultPath: typeof defaultName === 'string' ? defaultName : `SyntaxDesk-Backup.${ext}`,
+      filters: [
+        encrypted
+          ? { name: 'SyntaxDesk 加密备份', extensions: ['sdbackup'] }
+          : { name: 'SQLite 数据库', extensions: ['db'] },
+      ],
+    });
+    if (res.canceled || !res.filePath) return null;
+    return res.filePath;
+  });
+
+  ipcMain.handle('syntaxdesk:select-backup-file', async () => {
+    const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
+    const res = await dialog.showOpenDialog(win, {
+      title: '选择要导入恢复的备份文件',
+      properties: ['openFile'],
+      filters: [
+        { name: 'SyntaxDesk 备份或数据库', extensions: ['sdbackup', 'db'] },
+      ],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('syntaxdesk:open-in-folder', async (_event, targetPath) => {
+    if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
+    const resolved = path.resolve(targetPath.trim());
+    if (!fs.existsSync(resolved)) return false;
+    if (fs.statSync(resolved).isDirectory()) {
+      await shell.openPath(resolved);
+    } else {
+      shell.showItemInFolder(resolved);
+    }
+    return true;
+  });
+
+  ipcMain.handle('syntaxdesk:relaunch-app', async () => {
+    if (embeddedServer) {
+      try {
+        await embeddedServer.close();
+      } catch {
+        // ignore close failure
+      }
+      embeddedServer = null;
+    }
+    if (serverModuleExports && typeof serverModuleExports.closeSharedDb === 'function') {
+      try {
+        serverModuleExports.closeSharedDb();
+      } catch {
+        // ignore
+      }
+    }
+    app.relaunch();
+    app.exit(0);
+    return true;
+  });
 }
 
 /** 创建并配置 SyntaxDesk 桌面端主窗口（启用 contextIsolation 并挂载 webview 预加载脚本）。 */
@@ -100,6 +215,19 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 app.whenReady().then(async () => {
+  registerDesktopIpcHandlers();
+  const iconPath = path.join(__dirname, '..', 'build', 'icon.png');
+  if (process.platform === 'darwin' && fs.existsSync(iconPath)) {
+    try {
+      const dockIcon = nativeImage.createFromPath(iconPath);
+      if (!dockIcon.isEmpty()) {
+        app.dock?.setIcon(dockIcon);
+      }
+    } catch {
+      // ignore dock icon failure
+    }
+  }
+
   const isPackagedMode = app.isPackaged || process.env.SYNTAXDESK_PACKAGED === '1';
   let startUrl =
     process.env.SYNTAXDESK_START_URL ||
@@ -135,6 +263,13 @@ app.on('before-quit', async () => {
       // ignore close errors during shutdown
     }
     embeddedServer = null;
+  }
+  if (serverModuleExports && typeof serverModuleExports.closeSharedDb === 'function') {
+    try {
+      serverModuleExports.closeSharedDb();
+    } catch {
+      // ignore db close errors
+    }
   }
 });
 

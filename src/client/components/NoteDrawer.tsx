@@ -114,6 +114,7 @@ export const NoteDrawer = forwardRef<NoteDrawerHandle, NoteDrawerProps>(function
     };
   }, []);
 
+  /** 展示随读笔记栏底部轻提示消息并在 2.2 秒后自动隐藏。 */
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -122,6 +123,7 @@ export const NoteDrawer = forwardRef<NoteDrawerHandle, NoteDrawerProps>(function
     }, 2200);
   }, []);
 
+  /** 将当前未保存的笔记草稿快照持久化到后端，支持卸载时 keepalive 发送。 */
   const persistSnapshot = useCallback(async (snap: NoteSnapshot, keepalive = false) => {
     if (!snap.dirty) return snap.noteId;
     if (!snap.noteId && !snap.content.trim()) {
@@ -320,6 +322,7 @@ export const NoteDrawer = forwardRef<NoteDrawerHandle, NoteDrawerProps>(function
     [scheduleSave]
   );
 
+  /** 切换底部笔记抽屉展开与收起状态。 */
   const toggleDrawer = useCallback(() => {
     setExpanded((prev) => !prev);
   }, []);

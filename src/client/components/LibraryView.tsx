@@ -11,12 +11,13 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { DocumentDetail, DocumentSummary } from '../../shared/types.js';
+import type { DocWebPoint, DocumentDetail, DocumentSummary } from '../../shared/types.js';
 import { api } from '../api.js';
 import { EditDocumentModal } from './EditDocumentModal.js';
 
 interface LibraryViewProps {
   documents: DocumentSummary[];
+  docWebMap?: Record<string, DocWebPoint>;
   onOpenDocument: (id: string) => void;
   onRefreshDocuments: () => Promise<void>;
   onDocumentUpdated: (doc: DocumentDetail) => Promise<void> | void;
@@ -28,6 +29,7 @@ type ImportTab = 'url' | 'text' | 'file';
 /** 书架首页组件：负责文档列表管理以及网页、文本与多格式文件导入。 */
 export function LibraryView({
   documents,
+  docWebMap,
   onOpenDocument,
   onRefreshDocuments,
   onDocumentUpdated,
@@ -376,7 +378,39 @@ export function LibraryView({
             <div className="space-y-3">
               {documents.map((doc) => {
                 const badge = sourceBadge(doc.sourceType);
-                const pct = Math.round((doc.progressRatio || 0) * 100);
+                const isWebDoc = doc.sourceType === 'url';
+                const webPoint = isWebDoc ? docWebMap?.[doc.id] : undefined;
+                const visitedCount = webPoint?.visitedUrls?.length ?? (webPoint?.url ? 1 : 0);
+                const detectedTotal = webPoint?.totalPages ?? 0;
+                const hasSiteEstimate = isWebDoc && detectedTotal >= 2 && visitedCount > 0;
+                const effectiveTotal = hasSiteEstimate ? Math.max(detectedTotal, visitedCount) : 0;
+                const pagePct = Math.round(
+                  ((webPoint ? webPoint.scrollRatio : doc.progressRatio) || 0) * 100
+                );
+                const barPct = hasSiteEstimate
+                  ? Math.min(100, Math.round((visitedCount / effectiveTotal) * 100))
+                  : pagePct;
+                const progressText = isWebDoc
+                  ? hasSiteEstimate
+                    ? `已读 ${visitedCount} / ${effectiveTotal} 页 · ${barPct}%`
+                    : visitedCount > 1
+                      ? `已读 ${visitedCount} 页 · 本页 ${pagePct}%`
+                      : `进度 ${pagePct}%`
+                  : `进度 ${barPct}%`;
+                const barTitle = isWebDoc
+                  ? hasSiteEstimate
+                    ? '基于文档站目录估算的整站阅读进度'
+                    : visitedCount > 1
+                      ? '当前停留子页滚动进度'
+                      : '当前网页滚动进度'
+                  : '文章总体阅读进度';
+                const lastSubpageLabel =
+                  isWebDoc &&
+                  webPoint &&
+                  ((webPoint.pageTitle && webPoint.pageTitle !== doc.title) ||
+                    (webPoint.url && webPoint.url !== doc.sourceRef))
+                    ? webPoint.pageTitle || webPoint.url
+                    : '';
                 return (
                   <div
                     key={doc.id}
@@ -403,9 +437,14 @@ export function LibraryView({
                           </span>
                           <span className="flex items-center gap-1">
                             <Clock className="h-3.5 w-3.5" />
-                            进度 {pct}%
+                            {progressText}
                           </span>
                         </div>
+                        {lastSubpageLabel && (
+                          <div className="mt-1.5 truncate text-xs text-amber-700/90">
+                            上次停在：{lastSubpageLabel}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1">
@@ -432,10 +471,13 @@ export function LibraryView({
                       </div>
                     </div>
 
-                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-stone-100">
+                    <div
+                      title={barTitle}
+                      className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-stone-100"
+                    >
                       <div
                         className="h-full rounded-full bg-amber-500 transition-all"
-                        style={{ width: `${Math.max(pct, 2)}%` }}
+                        style={{ width: `${Math.max(barPct, 2)}%` }}
                       />
                     </div>
                   </div>

@@ -9,17 +9,26 @@ export interface TextSelectionPayload {
 }
 
 interface ArticlePaneProps {
+  documentId: string;
   blocks: DocumentBlock[];
   activeSentenceId: string | null;
   speakingSentenceId: string | null;
   highlightedWord: string | null;
   lastSavedSentenceId: string | null;
+  initialScrollY?: number;
+  initialProgressRatio?: number;
+  onRestoredPosition?: (notice: string) => void;
   onSelectSentence: (sentence: SentenceItem) => void;
   onTextSelection: (payload: TextSelectionPayload) => void;
   onSpeakSelection: (text: string) => void;
   onDeepAnalyzeSelection: () => void;
   onQuoteSelection?: (text: string) => void;
-  onProgressChange: (ratio: number, sentenceId: string | null) => void;
+  onProgressChange: (
+    ratio: number,
+    sentenceId: string | null,
+    scrollY?: number,
+    immediate?: boolean
+  ) => void;
   onVisibleBlockIdsChange?: (blockIds: string[]) => void;
 }
 
@@ -41,13 +50,17 @@ function renderHighlightedSentence(text: string, highlightedWord: string | null)
   );
 }
 
-/** 纯净阅读中栏正文渲染组件：支持点句精析、划选悬浮条、朗读自动滚动与可视区追踪。 */
+/** 纯净阅读中栏正文渲染组件：支持点句精析、划选悬浮条、朗读自动滚动与精准进度记忆恢复。 */
 export function ArticlePane({
+  documentId,
   blocks,
   activeSentenceId,
   speakingSentenceId,
   highlightedWord,
   lastSavedSentenceId,
+  initialScrollY = 0,
+  initialProgressRatio = 0,
+  onRestoredPosition,
   onSelectSentence,
   onTextSelection,
   onSpeakSelection,
@@ -64,6 +77,18 @@ export function ArticlePane({
   } | null>(null);
 
   const sentenceLookup = useRef(new Map<string, SentenceItem>());
+  const latestProgressRef = useRef<{
+    ratio: number;
+    sentenceId: string | null;
+    scrollY: number;
+    dirty: boolean;
+  }>({ ratio: initialProgressRatio, sentenceId: lastSavedSentenceId, scrollY: initialScrollY, dirty: false });
+  const restoredKeyRef = useRef<string>('');
+  const onProgressChangeRef = useRef(onProgressChange);
+  onProgressChangeRef.current = onProgressChange;
+  const onRestoredRef = useRef(onRestoredPosition);
+  onRestoredRef.current = onRestoredPosition;
+
   useEffect(() => {
     const map = new Map<string, SentenceItem>();
     for (const b of blocks) {
@@ -74,7 +99,39 @@ export function ArticlePane({
     sentenceLookup.current = map;
   }, [blocks]);
 
-  // Smooth scroll when TTS speaks or bookmark jumps
+  /** 扫描当前滚动视口顶部最先可见的句子 ID 作为自动阅读记忆锚点。 */
+  const findTopVisibleSentenceId = (el: HTMLElement): string | null => {
+    const cRect = el.getBoundingClientRect();
+    const nodes = el.querySelectorAll<HTMLElement>('[data-sentence-id]');
+    for (const node of nodes) {
+      const r = node.getBoundingClientRect();
+      if (r.bottom > cRect.top + 8 && r.top < cRect.bottom) {
+        return node.dataset.sentenceId ?? null;
+      }
+    }
+    return null;
+  };
+
+  /** 计算当前容器阅读进度与锚点句子并更新最新待持久化快照。 */
+  const captureCurrentPosition = (overrideSentenceId?: string | null) => {
+    const el = containerRef.current;
+    if (!el) return null;
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    const ratio = maxScroll <= 0 ? 1 : Math.min(1, Math.max(0, el.scrollTop / maxScroll));
+    const anchorId =
+      overrideSentenceId !== undefined
+        ? overrideSentenceId
+        : activeSentenceId || findTopVisibleSentenceId(el);
+    latestProgressRef.current = {
+      ratio,
+      sentenceId: anchorId,
+      scrollY: el.scrollTop,
+      dirty: true,
+    };
+    return latestProgressRef.current;
+  };
+
+  // Smooth scroll when TTS speaks
   useEffect(() => {
     const targetId = speakingSentenceId || activeSentenceId;
     if (!targetId || !containerRef.current) return;
@@ -86,15 +143,43 @@ export function ArticlePane({
     }
   }, [speakingSentenceId]);
 
+  // 首次进入文档、切章或外部显式从书签跳转时，仅恢复一次上次阅读记忆点
+  const chapterHeadId = blocks[0]?.id ?? '';
   useEffect(() => {
-    if (!lastSavedSentenceId || !containerRef.current) return;
-    const el = containerRef.current.querySelector<HTMLElement>(
-      `[data-sentence-id="${CSS.escape(lastSavedSentenceId)}"]`
-    );
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }, [lastSavedSentenceId]);
+    const container = containerRef.current;
+    if (!container || blocks.length === 0) return;
+    const restoreKey = `${documentId}::${chapterHeadId}::${lastSavedSentenceId ?? ''}::${Math.round(initialScrollY)}`;
+    if (restoredKeyRef.current === restoreKey) return;
+    restoredKeyRef.current = restoreKey;
+
+    const raf = window.requestAnimationFrame(() => {
+      let restored = false;
+      if (lastSavedSentenceId) {
+        const el = container.querySelector<HTMLElement>(
+          `[data-sentence-id="${CSS.escape(lastSavedSentenceId)}"]`
+        );
+        if (el) {
+          el.scrollIntoView({ behavior: 'auto', block: 'start' });
+          restored = container.scrollTop > 12;
+        }
+      }
+      if (!restored && initialScrollY > 12) {
+        const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+        container.scrollTop = Math.min(maxScroll, initialScrollY);
+        restored = container.scrollTop > 12;
+      } else if (!restored && initialProgressRatio > 0.02) {
+        const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+        if (maxScroll > 0) {
+          container.scrollTop = maxScroll * Math.min(1, initialProgressRatio);
+          restored = container.scrollTop > 12;
+        }
+      }
+      if (restored) {
+        onRestoredRef.current?.('已自动续读至上次阅读位置');
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [documentId, chapterHeadId, blocks.length, lastSavedSentenceId, initialScrollY, initialProgressRatio]);
 
   /** 响应鼠标抬起划选事件，提取所跨句子并定位弹出操作浮条。 */
   const handleMouseUp = () => {
@@ -195,19 +280,39 @@ export function ArticlePane({
     };
   }, [blocks, onVisibleBlockIdsChange]);
 
-  // Report reading progress on scroll
+  // Report reading progress on scroll & flush before unmount/unload
   const progressTimer = useRef<number | null>(null);
-  /** 防抖上报当前滚动阅读进度比例。 */
+  /** 防抖上报当前滚动阅读进度比例、顶部可见句锚点与滚动坐标。 */
   const handleScroll = () => {
+    captureCurrentPosition();
     if (progressTimer.current) window.clearTimeout(progressTimer.current);
     progressTimer.current = window.setTimeout(() => {
-      const el = containerRef.current;
-      if (!el) return;
-      const maxScroll = el.scrollHeight - el.clientHeight;
-      const ratio = maxScroll <= 0 ? 1 : Math.min(1, Math.max(0, el.scrollTop / maxScroll));
-      onProgressChange(ratio, activeSentenceId);
-    }, 500);
+      const snap = captureCurrentPosition();
+      if (!snap) return;
+      snap.dirty = false;
+      onProgressChangeRef.current(snap.ratio, snap.sentenceId, snap.scrollY, false);
+    }, 350);
   };
+
+  useEffect(() => {
+    /** 窗口关闭或页面卸载前立即通过 keepalive 通道抢存最后阅读记忆点。 */
+    const onBeforeUnload = () => {
+      const snap = captureCurrentPosition() ?? latestProgressRef.current;
+      if (snap.dirty) {
+        onProgressChangeRef.current(snap.ratio, snap.sentenceId, snap.scrollY, true);
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      if (progressTimer.current) window.clearTimeout(progressTimer.current);
+      if (latestProgressRef.current.dirty) {
+        const snap = latestProgressRef.current;
+        snap.dirty = false;
+        onProgressChangeRef.current(snap.ratio, snap.sentenceId, snap.scrollY, true);
+      }
+    };
+  }, [documentId]);
 
   /** 将段内句子列表渲染为可点击、可同步高亮的交互行内节点。 */
   const renderSentences = (sentences: SentenceItem[]) =>
@@ -224,6 +329,11 @@ export function ArticlePane({
             e.stopPropagation();
             setFloatingBar(null);
             onSelectSentence(s);
+            const snap = captureCurrentPosition(s.id);
+            if (snap) {
+              snap.dirty = false;
+              onProgressChangeRef.current(snap.ratio, s.id, snap.scrollY, false);
+            }
           }}
           className={`cursor-pointer rounded px-0.5 transition-colors ${
             isSpeaking

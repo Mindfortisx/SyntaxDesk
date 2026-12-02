@@ -25,6 +25,7 @@ import type {
 } from '../../shared/types.js';
 import { formatShortcutDisplay } from '../../shared/shortcuts.js';
 import { api } from '../api.js';
+import { isLocalLlmConfigured } from '../constants/llmPresets.js';
 import { useQuickTranslation } from '../hooks/useQuickTranslation.js';
 import { useSpeech } from '../hooks/useSpeech.js';
 import { applyGlossaryTermToWords, extractGlossaryHintsForText } from '../utils/glossary.js';
@@ -74,8 +75,9 @@ const MODE_DESCRIPTIONS: Array<{
   },
 ];
 
-/** 判断当前是否已配置对应大模型厂商的 API Key。 */
+/** 判断当前是否已配置对应大模型厂商的 API Key（本地模型端点免填 Key）。 */
 function hasConfiguredLlmKey(settings: AppSettings): boolean {
+  if (isLocalLlmConfigured(settings)) return true;
   return settings.llmProvider === 'gemini'
     ? Boolean(settings.geminiApiKey.trim())
     : Boolean(settings.openaiApiKey.trim());
@@ -168,6 +170,8 @@ export function ReaderView({
   const [noteDrawerState, setNoteDrawerState] = useState({ visible: false, charCount: 0 });
   const noteShortcutLabel = formatShortcutDisplay(settings.shortcutToggleNotes);
   const docSourceUrl = /^https?:\/\//i.test(document.sourceRef) ? document.sourceRef : '';
+  const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
+  const restoredNoticeTimerRef = useRef<number | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(() => {
     const key = `rc_notice_${document.id}`;
     const msg = window.sessionStorage.getItem(key);
@@ -275,6 +279,7 @@ export function ReaderView({
     [aiWordsByWord]
   );
 
+  /** 刷新当前阅读段落或划选区对应的左栏本地词典生词列表。 */
   const refreshLocalVocab = useCallback(async () => {
     if (targetSentences.length === 0) {
       setWords([]);
@@ -436,6 +441,27 @@ export function ReaderView({
   // Mode: scroll_stream — background queue for visible unanalyzed sentences
   const llmConfigured = hasConfiguredLlmKey(settings);
   const scrollInFlightRef = useRef(false);
+
+  // 新用户首次打开内置示范文章且未配置 Key 时，自动选定首句并展示内置离线精析样例
+  useEffect(() => {
+    if (document.id !== 'sample-deep-reading' || llmConfigured) return;
+    if (grammarMap.size > 0 || activeSentence || selection) return;
+    const firstSent =
+      currentChapterBlocks.find((b) => b.type !== 'h1')?.sentences[0] ?? chapterSentences[0];
+    if (!firstSent) return;
+    setActiveSentence(firstSent);
+    api
+      .analyzeDeep({
+        documentId: document.id,
+        scope: firstSent.id,
+        sentences: [firstSent],
+        filterLevel,
+      })
+      .then((res) => {
+        recordAiOutputs(res.sentences, res.words);
+      })
+      .catch(() => {});
+  }, [document.id, llmConfigured, chapterSentences, grammarMap.size, activeSentence, selection, filterLevel, recordAiOutputs]);
 
   useEffect(() => {
     if (settings.analysisMode !== 'scroll_stream') return;
@@ -726,12 +752,26 @@ export function ReaderView({
     setBookmarkedGrammarKeys((prev) => new Set(prev).add(item.keyText));
   };
 
+  /** 同步保存当前文章阅读进度百分比、最后停留句子与滚动坐标。 */
   const handleProgressChange = useCallback(
-    (ratio: number, sentenceId: string | null) => {
-      api.updateProgress(document.id, ratio, sentenceId).catch(() => {});
+    (ratio: number, sentenceId: string | null, scrollY?: number, immediate?: boolean) => {
+      if (immediate) {
+        api.updateProgressKeepalive(document.id, ratio, sentenceId, scrollY);
+      } else {
+        api.updateProgress(document.id, ratio, sentenceId, scrollY).catch(() => {});
+      }
     },
     [document.id]
   );
+
+  /** 短暂展示阅读记忆恢复提示条并于 2.6 秒后自动收起。 */
+  const handleRestoredPosition = useCallback((msg: string) => {
+    setRestoredNotice(msg);
+    if (restoredNoticeTimerRef.current) window.clearTimeout(restoredNoticeTimerRef.current);
+    restoredNoticeTimerRef.current = window.setTimeout(() => {
+      setRestoredNotice(null);
+    }, 2600);
+  }, []);
 
   // 监听左右分栏分隔条拖拽事件
   useEffect(() => {
@@ -906,8 +946,27 @@ export function ReaderView({
         </div>
       </div>
 
+      {/* 首次操作速览轻提示 */}
+      {!settings.readerTipsDismissed && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50/75 px-4 py-1.5 text-[11px] text-amber-950">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="font-semibold text-amber-900">快速上手：</span>
+            <span>① 点击任意句子 → 左看音标词性、右看句法拆解</span>
+            <span>② 鼠标划选片段 → 局部翻译与摘录</span>
+            <span>③ 按 <kbd className="rounded border border-amber-300 bg-white px-1 font-mono text-[10px]">{noteShortcutLabel || '⌘J'}</kbd> → 呼出随读笔记抽屉</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ readerTipsDismissed: true })}
+            className="rounded px-1.5 py-0.5 text-[11px] font-medium text-amber-800 hover:bg-amber-200/50"
+          >
+            知道了
+          </button>
+        </div>
+      )}
+
       {/* Optional Chapter / Pre-analyze / Import Notice Strip */}
-      {(hasChapters || settings.analysisMode === 'full_preanalyze' || importNotice || (settings.analysisMode === 'scroll_stream' && !llmConfigured)) && (
+      {(hasChapters || settings.analysisMode === 'full_preanalyze' || importNotice || restoredNotice || (settings.analysisMode === 'scroll_stream' && !llmConfigured)) && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200/80 bg-amber-50/45 px-4 py-1.5 text-xs">
           <div className="flex flex-wrap items-center gap-3">
             {hasChapters && (
@@ -954,6 +1013,12 @@ export function ReaderView({
                 >
                   <X className="h-3 w-3" />
                 </button>
+              </span>
+            )}
+
+            {restoredNotice && (
+              <span className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+                {restoredNotice}
               </span>
             )}
           </div>
@@ -1066,11 +1131,15 @@ export function ReaderView({
         {/* Center Article */}
         <div className="min-w-0 flex-1 overflow-hidden">
           <ArticlePane
+            documentId={document.id}
             blocks={currentChapterBlocks}
             activeSentenceId={activeSentence?.id ?? null}
             speakingSentenceId={speech.activeSentenceId}
             highlightedWord={highlightedWord}
             lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
+            initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
+            initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
+            onRestoredPosition={handleRestoredPosition}
             onSelectSentence={(sent) => {
               setSelection(null);
               setSelectionGrammar([]);

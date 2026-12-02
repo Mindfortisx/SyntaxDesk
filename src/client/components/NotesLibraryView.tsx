@@ -82,6 +82,7 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
     return () => window.clearTimeout(timer);
   }, [queryInput]);
 
+  /** 将选中的笔记数据加载至右侧编辑区状态。 */
   const loadDraftIntoState = useCallback((note: NoteItem | null) => {
     if (!note) {
       draftRef.current = null;
@@ -106,6 +107,7 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
     setSaveError(null);
   }, []);
 
+  /** 持久化右侧正在编辑的笔记草稿内容与标签。 */
   const persistDraft = useCallback(async (snap: DraftSnapshot, keepalive = false) => {
     if (!snap.dirty) return;
     /** 校验当前编辑草稿是否仍对应待保存的笔记 ID。 */
@@ -177,6 +179,7 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
     [persistDraft]
   );
 
+  /** 防抖调度全局笔记编辑区 600ms 后的自动保存任务。 */
   const scheduleSave = useCallback(() => {
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {

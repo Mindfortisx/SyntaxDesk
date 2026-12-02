@@ -3,6 +3,11 @@
 export interface SyntaxDeskDesktopBridge {
   isElectron: boolean;
   platform: string;
+  selectDirectory?: (defaultPath?: string) => Promise<string | null>;
+  saveBackupFile?: (defaultName?: string, encrypted?: boolean) => Promise<string | null>;
+  selectBackupFile?: () => Promise<string | null>;
+  openInFolder?: (targetPath: string) => Promise<boolean>;
+  relaunchApp?: () => Promise<boolean>;
 }
 
 export interface ElectronWebviewElement extends HTMLWebViewElement {

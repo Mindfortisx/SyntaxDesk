@@ -18,11 +18,13 @@ import {
 import type {
   AnalysisMode,
   AppSettings,
+  DocWebPoint,
   DocumentDetail,
   SentenceGrammar,
   SentenceItem,
   VocabFilterLevel,
   VocabItem,
+  WebScrollPoint,
 } from '../../shared/types.js';
 import { detectAntiBotChallengeText } from '../../shared/antiBot.js';
 import { formatShortcutDisplay } from '../../shared/shortcuts.js';
@@ -40,6 +42,18 @@ interface WebBrowserReaderProps {
   initialUrl: string;
   linkedDoc: DocumentDetail | null;
   settings: AppSettings;
+  webScrollMap?: Record<string, WebScrollPoint>;
+  docWebPoint?: DocWebPoint | null;
+  onWebUrlChange?: (url: string) => void;
+  onWebScrollSave?: (url: string, scrollY: number, scrollRatio: number) => void;
+  onDocWebUpdate?: (
+    documentId: string,
+    url: string,
+    scrollY: number,
+    scrollRatio: number,
+    pageTitle?: string,
+    totalPages?: number
+  ) => void;
   onBackToLibrary: () => void;
   onOpenSettings: () => void;
   onUpdateSettings: (partial: Partial<AppSettings>) => Promise<void>;
@@ -52,6 +66,7 @@ interface WebviewPageContentPayload {
   url: string;
   title: string;
   paragraphs: string[];
+  siteTotalPages?: number;
 }
 
 interface WebviewSelectionPayload {
@@ -93,11 +108,29 @@ function normalizeUserUrl(raw: string): string {
   return `https://${trimmed}`;
 }
 
+/** 去掉网址末尾的 #hash 锚点片段，用于模糊匹配同一页面的滚动记忆点。 */
+function normalizeWebScrollKey(url: string): string {
+  if (!url) return '';
+  try {
+    const u = new URL(url);
+    u.hash = '';
+    return u.toString();
+  } catch {
+    const idx = url.indexOf('#');
+    return idx >= 0 ? url.slice(0, idx) : url;
+  }
+}
+
 /** 桌面端原网页伴读工作台：内嵌真实 Electron webview 浏览器并联动左右两栏与底部笔记抽屉。 */
 export function WebBrowserReader({
   initialUrl,
   linkedDoc: initialLinkedDoc,
   settings,
+  webScrollMap,
+  docWebPoint,
+  onWebUrlChange,
+  onWebScrollSave,
+  onDocWebUpdate,
   onBackToLibrary,
   onOpenSettings,
   onUpdateSettings,
@@ -106,10 +139,37 @@ export function WebBrowserReader({
   onOpenNotesLibrary,
 }: WebBrowserReaderProps) {
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
+  const restoredUrlsRef = useRef<Set<string>>(new Set());
+  const webScrollMapRef = useRef(webScrollMap);
+  webScrollMapRef.current = webScrollMap;
+  const docWebPointRef = useRef(docWebPoint);
+  docWebPointRef.current = docWebPoint;
+  const onWebUrlChangeRef = useRef(onWebUrlChange);
+  onWebUrlChangeRef.current = onWebUrlChange;
+  const onWebScrollSaveRef = useRef(onWebScrollSave);
+  onWebScrollSaveRef.current = onWebScrollSave;
+  const onDocWebUpdateRef = useRef(onDocWebUpdate);
+  onDocWebUpdateRef.current = onDocWebUpdate;
+  // 仅用于控制 <webview> 首次挂载时的 src，避免实时 URL 变动触发 React 重设 src 属性引起 ERR_ABORTED(-3)
+  const [webviewInitialSrc, setWebviewInitialSrc] = useState(initialUrl);
+  const activeUrlRef = useRef(initialUrl);
   const [linkedDoc, setLinkedDoc] = useState<DocumentDetail | null>(initialLinkedDoc);
+  const linkedDocRef = useRef(linkedDoc);
+  linkedDocRef.current = linkedDoc;
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressInput, setAddressInput] = useState(initialUrl);
   const [pageTitle, setPageTitle] = useState(initialLinkedDoc?.title || initialUrl);
+  const pageTitleRef = useRef(pageTitle);
+  pageTitleRef.current = pageTitle;
+  const latestScrollRef = useRef<{ url: string; scrollY: number; scrollRatio: number }>({
+    url: initialUrl,
+    scrollY: 0,
+    scrollRatio: 0,
+  });
+  const siteTotalPagesRef = useRef<number | undefined>(docWebPoint?.totalPages);
+  if (docWebPoint?.totalPages && docWebPoint.totalPages > (siteTotalPagesRef.current ?? 0)) {
+    siteTotalPagesRef.current = docWebPoint.totalPages;
+  }
   const [isLoadingPage, setIsLoadingPage] = useState(Boolean(initialUrl));
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
@@ -133,6 +193,12 @@ export function WebBrowserReader({
   const [showModeMenu, setShowModeMenu] = useState(false);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
   const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
+  const [scrollRestoreNotice, setScrollRestoreNotice] = useState<string | null>(null);
+  const restoreNoticeTimerRef = useRef<number | null>(null);
+  const docProgressTimerRef = useRef<number | null>(null);
+  const latestDocProgressRef = useRef<{ docId: string; scrollY: number; scrollRatio: number } | null>(
+    null
+  );
 
   const [leftWidth, setLeftWidth] = useState(310);
   const [rightWidth, setRightWidth] = useState(375);
@@ -145,6 +211,7 @@ export function WebBrowserReader({
   const toggleShortcutRef = useRef(settings.shortcutToggleNotes);
   const noteShortcutLabel = formatShortcutDisplay(settings.shortcutToggleNotes);
 
+  /** 将宿主配置的快捷键同步下发给内嵌 webview 预加载脚本。 */
   const syncShortcutsToWebview = useCallback(() => {
     try {
       webviewRef.current?.send('rc:set-shortcuts', {
@@ -176,9 +243,11 @@ export function WebBrowserReader({
   }, [settings.defaultVocabFilter]);
 
   useEffect(() => {
-    setCurrentUrl(initialUrl);
-    setAddressInput(initialUrl);
     if (!initialUrl) {
+      activeUrlRef.current = '';
+      setWebviewInitialSrc('');
+      setCurrentUrl('');
+      setAddressInput('');
       setPageTitle('');
       setIsLoadingPage(false);
       setCanGoBack(false);
@@ -191,13 +260,33 @@ export function WebBrowserReader({
       setGrammarError(null);
       return;
     }
+
     const wv = webviewRef.current;
-    setPageTitle(initialLinkedDoc?.title || initialUrl);
-    if (wv && wv.src !== initialUrl) {
-      setIsLoadingPage(true);
-      wv.src = initialUrl;
+    let liveUrl = '';
+    try {
+      liveUrl = wv?.getURL?.() || '';
+    } catch {
+      liveUrl = '';
     }
-  }, [initialUrl, initialLinkedDoc]);
+
+    // 忽略由 onWebUrlChange 回流引发的相同 URL 重复通知，防止中断正在加载中的导航请求
+    if (initialUrl === activeUrlRef.current || initialUrl === liveUrl) {
+      return;
+    }
+
+    restoredUrlsRef.current.clear();
+    activeUrlRef.current = initialUrl;
+    setCurrentUrl(initialUrl);
+    setAddressInput(initialUrl);
+    setPageTitle(initialLinkedDoc?.title || initialUrl);
+    setIsLoadingPage(true);
+
+    if (!webviewInitialSrc) {
+      setWebviewInitialSrc(initialUrl);
+    } else if (wv) {
+      wv.loadURL(initialUrl).catch(() => {});
+    }
+  }, [initialUrl, initialLinkedDoc, webviewInitialSrc]);
 
   useEffect(() => {
     api
@@ -228,6 +317,7 @@ export function WebBrowserReader({
     return pageSentences;
   }, [webSelection, selectionSentences, settings.analysisMode, pageSentences]);
 
+  /** 提取并刷新当前网页可见段落或划选区对应的左栏生词列表。 */
   const refreshVocab = useCallback(async () => {
     if (targetSentences.length === 0) {
       setWords([]);
@@ -246,7 +336,7 @@ export function WebBrowserReader({
     refreshVocab();
   }, [refreshVocab]);
 
-  const hasActiveUrl = Boolean(currentUrl);
+  const hasActiveUrl = Boolean(webviewInitialSrc);
 
   // Attach Electron webview lifecycle & IPC listeners when webview is mounted
   useEffect(() => {
@@ -260,6 +350,7 @@ export function WebBrowserReader({
         setCanGoForward(wv.canGoForward());
         const u = wv.getURL();
         if (u) {
+          activeUrlRef.current = u;
           setCurrentUrl(u);
           setAddressInput(u);
         }
@@ -276,12 +367,78 @@ export function WebBrowserReader({
       setSnapshotNotice(null);
     };
 
-    /** DOM 就绪时向嵌入网页下发当前快捷键配置。 */
-    const onDomReady = () => {
-      syncShortcutsToWebview();
+    /** 为当前加载页面查找匹配的历史滚动记忆点（支持精确匹配、去 #hash 匹配及关联文档保底）。 */
+    const findSavedScrollPoint = (targetUrl: string): { scrollY: number; scrollRatio: number } | null => {
+      if (!targetUrl) return null;
+      const map = webScrollMapRef.current;
+      const exact = map?.[targetUrl];
+      if (exact && exact.scrollY > 10) {
+        return { scrollY: exact.scrollY, scrollRatio: exact.scrollRatio };
+      }
+      const normTarget = normalizeWebScrollKey(targetUrl);
+      if (map) {
+        const directNorm = map[normTarget];
+        if (directNorm && directNorm.scrollY > 10) {
+          return { scrollY: directNorm.scrollY, scrollRatio: directNorm.scrollRatio };
+        }
+        let bestMatch: WebScrollPoint | null = null;
+        for (const [k, v] of Object.entries(map)) {
+          if (v && v.scrollY > 10 && normalizeWebScrollKey(k) === normTarget) {
+            if (!bestMatch || (v.updatedAt || '').localeCompare(bestMatch.updatedAt || '') > 0) {
+              bestMatch = v;
+            }
+          }
+        }
+        if (bestMatch) {
+          return { scrollY: bestMatch.scrollY, scrollRatio: bestMatch.scrollRatio };
+        }
+      }
+      const docPt = docWebPointRef.current;
+      if (docPt && docPt.scrollY > 10 && normalizeWebScrollKey(docPt.url) === normTarget) {
+        return { scrollY: docPt.scrollY, scrollRatio: docPt.scrollRatio };
+      }
+      const currentLinked = linkedDocRef.current;
+      if (
+        currentLinked &&
+        (currentLinked.lastScrollY ?? 0) > 10 &&
+        normalizeWebScrollKey(currentLinked.sourceRef) === normTarget
+      ) {
+        return {
+          scrollY: currentLinked.lastScrollY ?? 0,
+          scrollRatio: currentLinked.progressRatio ?? 0,
+        };
+      }
+      return null;
     };
 
-    /** 页面加载完毕后更新导航状态、下发快捷键并请求重新提取正文。 */
+    /** 尝试将当前嵌入网页恢复到上次阅读的滚动位置并显示短暂提示。 */
+    const tryRestoreScrollForCurrentPage = () => {
+      try {
+        const liveUrl = wv.getURL() || activeUrlRef.current;
+        if (!liveUrl) return;
+        const restoreKey = normalizeWebScrollKey(liveUrl) || liveUrl;
+        if (restoredUrlsRef.current.has(restoreKey)) return;
+        const saved = findSavedScrollPoint(liveUrl);
+        if (!saved || saved.scrollY <= 10) return;
+        restoredUrlsRef.current.add(restoreKey);
+        wv.send('rc:restore-scroll', saved);
+        setScrollRestoreNotice('已续读至上次网页位置');
+        if (restoreNoticeTimerRef.current) window.clearTimeout(restoreNoticeTimerRef.current);
+        restoreNoticeTimerRef.current = window.setTimeout(() => {
+          setScrollRestoreNotice(null);
+        }, 2600);
+      } catch {
+        // ignore if webview not ready
+      }
+    };
+
+    /** DOM 就绪时向嵌入网页下发当前快捷键配置并尝试恢复上次滚动位置。 */
+    const onDomReady = () => {
+      syncShortcutsToWebview();
+      tryRestoreScrollForCurrentPage();
+    };
+
+    /** 页面加载完毕后更新导航状态、下发快捷键、恢复上次滚动位置并请求重新提取正文。 */
     const onStopLoading = () => {
       setIsLoadingPage(false);
       syncNavState();
@@ -291,13 +448,51 @@ export function WebBrowserReader({
       } catch {
         // ignore if not ready
       }
+      tryRestoreScrollForCurrentPage();
     };
 
-    /** 网页发生跳转或站内翻页时清理上一页的划选与语法解析状态。 */
+    /** 网页发生跳转或站内翻页时清理上一页的划选与语法解析状态，并同步书架文档当前子页面记忆。 */
     const onNavigate = (e: Event & { url?: string }) => {
       if (e.url) {
+        const prevKey = normalizeWebScrollKey(activeUrlRef.current);
+        const nextKey = normalizeWebScrollKey(e.url);
+        const switchedPage = Boolean(prevKey && prevKey !== nextKey);
+        if (switchedPage) {
+          restoredUrlsRef.current.delete(prevKey);
+          pageTitleRef.current = '';
+        }
+        activeUrlRef.current = e.url;
         setCurrentUrl(e.url);
         setAddressInput(e.url);
+        onWebUrlChangeRef.current?.(e.url);
+        const currentLinked = linkedDocRef.current;
+        if (currentLinked) {
+          const existing = findSavedScrollPoint(e.url);
+          const nextY = existing?.scrollY ?? 0;
+          const nextRatio = existing?.scrollRatio ?? 0;
+          latestScrollRef.current = { url: e.url, scrollY: nextY, scrollRatio: nextRatio };
+          onDocWebUpdateRef.current?.(
+            currentLinked.id,
+            e.url,
+            nextY,
+            nextRatio,
+            switchedPage ? undefined : pageTitleRef.current || undefined,
+            siteTotalPagesRef.current
+          );
+          latestDocProgressRef.current = {
+            docId: currentLinked.id,
+            scrollY: nextY,
+            scrollRatio: nextRatio,
+          };
+          if (docProgressTimerRef.current) window.clearTimeout(docProgressTimerRef.current);
+          docProgressTimerRef.current = window.setTimeout(() => {
+            const latest = latestDocProgressRef.current;
+            if (!latest) return;
+            api
+              .updateProgress(latest.docId, latest.scrollRatio, null, latest.scrollY)
+              .catch(() => {});
+          }, 250);
+        }
       }
       setWebSelection(null);
       setHighlightedWord(null);
@@ -312,9 +507,27 @@ export function WebBrowserReader({
       syncNavState();
     };
 
-    /** 监听网页标题更新事件以刷新伴读标题。 */
+    /** 监听网页标题更新事件以刷新伴读标题，并同步记录当前子页面标题到书架记忆。 */
     const onTitleUpdated = (e: Event & { title?: string }) => {
-      if (e.title) setPageTitle(e.title);
+      if (e.title) {
+        pageTitleRef.current = e.title;
+        setPageTitle(e.title);
+        const currentLinked = linkedDocRef.current;
+        const activeUrl = activeUrlRef.current;
+        if (currentLinked && activeUrl && /^https?:\/\//i.test(activeUrl)) {
+          const sameLatest =
+            normalizeWebScrollKey(latestScrollRef.current.url) === normalizeWebScrollKey(activeUrl);
+          const fallbackPt = sameLatest ? latestScrollRef.current : findSavedScrollPoint(activeUrl);
+          onDocWebUpdateRef.current?.(
+            currentLinked.id,
+            activeUrl,
+            fallbackPt?.scrollY ?? 0,
+            fallbackPt?.scrollRatio ?? 0,
+            e.title,
+            siteTotalPagesRef.current
+          );
+        }
+      }
     };
 
     /** 接收 webview 预加载脚本发回的正文同步、划词与快捷键切换指令。 */
@@ -325,12 +538,41 @@ export function WebBrowserReader({
         const payload = (e.args?.[0] ?? null) as WebviewPageContentPayload | null;
         if (!payload) return;
         if (payload.url) {
+          activeUrlRef.current = payload.url;
           setCurrentUrl(payload.url);
           setAddressInput(payload.url);
         }
         const nextParagraphs = Array.isArray(payload.paragraphs) ? payload.paragraphs : [];
-        if (payload.title) setPageTitle(payload.title);
+        if (payload.title) {
+          pageTitleRef.current = payload.title;
+          setPageTitle(payload.title);
+        }
+        if (
+          typeof payload.siteTotalPages === 'number' &&
+          Number.isFinite(payload.siteTotalPages) &&
+          payload.siteTotalPages >= 2
+        ) {
+          siteTotalPagesRef.current = Math.max(
+            siteTotalPagesRef.current ?? 0,
+            Math.round(payload.siteTotalPages)
+          );
+        }
         setParagraphs(nextParagraphs);
+        const currentLinked = linkedDocRef.current;
+        const syncUrl = payload.url || activeUrlRef.current;
+        if (currentLinked && syncUrl && /^https?:\/\//i.test(syncUrl)) {
+          const sameLatest =
+            normalizeWebScrollKey(latestScrollRef.current.url) === normalizeWebScrollKey(syncUrl);
+          const fallbackPt = sameLatest ? latestScrollRef.current : findSavedScrollPoint(syncUrl);
+          onDocWebUpdateRef.current?.(
+            currentLinked.id,
+            syncUrl,
+            fallbackPt?.scrollY ?? 0,
+            fallbackPt?.scrollRatio ?? 0,
+            payload.title || pageTitleRef.current || undefined,
+            siteTotalPagesRef.current
+          );
+        }
 
         const joinedParagraphs = nextParagraphs.join('\n\n');
         const pageChallengeReason = detectAntiBotChallengeText(joinedParagraphs);
@@ -371,6 +613,41 @@ export function WebBrowserReader({
         setGrammarError(null);
       } else if (e.channel === 'rc:toggle-notes') {
         noteDrawerRef.current?.toggle();
+      } else if (e.channel === 'rc:scroll-pos') {
+        const payload = (e.args?.[0] ?? null) as {
+          url?: string;
+          scrollY?: number;
+          scrollRatio?: number;
+        } | null;
+        if (payload?.url && typeof payload.scrollY === 'number') {
+          const ratio = payload.scrollRatio ?? 0;
+          latestScrollRef.current = { url: payload.url, scrollY: payload.scrollY, scrollRatio: ratio };
+          onWebScrollSaveRef.current?.(payload.url, payload.scrollY, ratio);
+          const currentLinked = linkedDocRef.current;
+          if (currentLinked) {
+            onDocWebUpdateRef.current?.(
+              currentLinked.id,
+              payload.url,
+              payload.scrollY,
+              ratio,
+              pageTitleRef.current || undefined,
+              siteTotalPagesRef.current
+            );
+            latestDocProgressRef.current = {
+              docId: currentLinked.id,
+              scrollY: payload.scrollY,
+              scrollRatio: ratio,
+            };
+            if (docProgressTimerRef.current) window.clearTimeout(docProgressTimerRef.current);
+            docProgressTimerRef.current = window.setTimeout(() => {
+              const latest = latestDocProgressRef.current;
+              if (!latest) return;
+              api
+                .updateProgress(latest.docId, latest.scrollRatio, null, latest.scrollY)
+                .catch(() => {});
+            }, 600);
+          }
+        }
       }
     };
 
@@ -392,10 +669,23 @@ export function WebBrowserReader({
       } catch {
         // webview 尚未就绪时忽略，由后续生命周期事件接管
       }
+      tryRestoreScrollForCurrentPage();
     }, 450);
 
     return () => {
       window.clearTimeout(fallbackTimer);
+      if (docProgressTimerRef.current) {
+        window.clearTimeout(docProgressTimerRef.current);
+        docProgressTimerRef.current = null;
+        const latest = latestDocProgressRef.current;
+        if (latest) {
+          void api.updateProgressKeepalive(latest.docId, latest.scrollRatio, null, latest.scrollY);
+        }
+      }
+      if (restoreNoticeTimerRef.current) {
+        window.clearTimeout(restoreNoticeTimerRef.current);
+        restoreNoticeTimerRef.current = null;
+      }
       wv.removeEventListener('dom-ready', onDomReady);
       wv.removeEventListener('did-start-loading', onStartLoading);
       wv.removeEventListener('did-stop-loading', onStopLoading);
@@ -430,11 +720,12 @@ export function WebBrowserReader({
     };
   }, [hasActiveUrl]);
 
-  /** 打开指定英文网页地址（兼容从空欢迎页首次加载与已在浏览页内跳转）。 */
+  /** 打开指定英文网页地址（兼容从空欢迎页首次加载与已在浏览页内跳转，避免重复导航中止）。 */
   const navigateToUrl = (rawUrl: string) => {
     const target = normalizeUserUrl(rawUrl);
     if (!target) return;
-    const wasEmpty = !currentUrl;
+    const wasEmpty = !webviewInitialSrc;
+    activeUrlRef.current = target;
     setParagraphs([]);
     setWebSelection(null);
     setSelectionGrammar([]);
@@ -442,7 +733,10 @@ export function WebBrowserReader({
     setIsLoadingPage(true);
     setCurrentUrl(target);
     setAddressInput(target);
-    if (!wasEmpty && webviewRef.current) {
+    onWebUrlChange?.(target);
+    if (wasEmpty) {
+      setWebviewInitialSrc(target);
+    } else if (webviewRef.current) {
       webviewRef.current.loadURL(target).catch(() => {});
     }
   };
@@ -835,6 +1129,12 @@ export function WebBrowserReader({
 
         {/* Right Quick Actions */}
         <div className="flex items-center gap-1.5">
+          {scrollRestoreNotice && (
+            <span className="flex items-center gap-1 rounded-lg bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
+              <Check className="h-3 w-3" />
+              {scrollRestoreNotice}
+            </span>
+          )}
           {snapshotNotice && (
             <span className="flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] text-emerald-700">
               <Check className="h-3 w-3" />
@@ -1003,12 +1303,12 @@ export function WebBrowserReader({
 
         {/* Center: Real Live Browser Webview or Empty Welcome State */}
         <div className="relative min-w-0 flex-1 bg-white">
-          {currentUrl ? (
+          {webviewInitialSrc ? (
             <webview
               ref={(el) => {
                 webviewRef.current = el as ElectronWebviewElement | null;
               }}
-              src={currentUrl}
+              src={webviewInitialSrc}
               partition="persist:syntaxdesk-web"
               allowpopups
               className="h-full w-full"

@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getDataDir, getDefaultDbPath } from './paths.js';
+import { ensureSecureDir, ensureSecureFile, getDataDir, getDefaultDbPath } from './paths.js';
 import type {
+  AppNavTab,
   AppSettings,
   BookmarkCreateInput,
   BookmarkItem,
   DictStats,
+  DocWebPoint,
   DocumentBlock,
   DocumentChapter,
   DocumentDetail,
@@ -16,9 +18,16 @@ import type {
   NoteCreateInput,
   NoteItem,
   NoteUpdateInput,
+  ReadingSession,
   TermGlossaryItem,
+  WebScrollPoint,
 } from '../shared/types.js';
 import { countEnglishWords, countSentences, parsePlainTextToBlocks } from './services/ingest.js';
+import {
+  clearKeyDecryptFailureFlag,
+  decryptSettingSecrets,
+  encryptSettingSecrets,
+} from './services/secretStore.js';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   analysisMode: 'light_ondemand',
@@ -40,6 +49,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cloudTtsModel: 'tts-1',
   cloudTtsVoice: 'alloy',
   shortcutToggleNotes: 'Mod+J',
+  onboardingCompleted: false,
+  readerTipsDismissed: false,
 };
 
 const SAMPLE_ARTICLE_TITLE = 'How Deep Reading Reshapes Analytical Thinking';
@@ -54,9 +65,12 @@ Consider how urban planners have redesigned coastal cities over the past two dec
 /** 初始化 SQLite 数据库连接，建表并执行兼容老库的无损字段迁移。 */
 export function createDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ':memory:') {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    ensureSecureDir(path.dirname(dbPath));
   }
   const db = new DatabaseSync(dbPath);
+  if (dbPath !== ':memory:') {
+    ensureSecureFile(dbPath);
+  }
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -88,6 +102,7 @@ export function createDatabase(dbPath: string): DatabaseSync {
       sentence_count INTEGER NOT NULL DEFAULT 0,
       progress_ratio REAL NOT NULL DEFAULT 0,
       last_sentence_id TEXT,
+      last_scroll_y REAL NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -185,6 +200,9 @@ export function createDatabase(dbPath: string): DatabaseSync {
   if (!docColumns.some((col) => col.name === 'chapters_json')) {
     db.exec(`ALTER TABLE documents ADD COLUMN chapters_json TEXT NOT NULL DEFAULT '[]'`);
   }
+  if (!docColumns.some((col) => col.name === 'last_scroll_y')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN last_scroll_y REAL NOT NULL DEFAULT 0`);
+  }
 
   const bmColumns = db.prepare('PRAGMA table_info(bookmarks)').all() as Array<{ name: string }>;
   const bmColNames = new Set(bmColumns.map((c) => c.name));
@@ -229,27 +247,59 @@ function seedInitialData(db: DatabaseSync) {
   }
 }
 
-/** 读取并合并全局应用设置，缺失字段以默认值补齐。 */
+/** 读取并合并全局应用设置，解密安全钥匙串密钥，并对未引导过的老库自动标记完成向导。 */
 export function getSettings(db: DatabaseSync): AppSettings {
   const row = db
     .prepare('SELECT value_json FROM settings WHERE key = ?')
     .get('app_settings') as { value_json: string } | undefined;
   if (!row) return { ...DEFAULT_SETTINGS };
   try {
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(row.value_json) };
+    const parsed = JSON.parse(row.value_json) as Partial<AppSettings>;
+    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...parsed };
+    const { settings: decrypted, needsReencrypt } = decryptSettingSecrets(merged);
+
+    if (parsed.onboardingCompleted === undefined) {
+      const hasCustomDocs = db
+        .prepare("SELECT 1 FROM documents WHERE id != 'sample-deep-reading' LIMIT 1")
+        .get();
+      if (
+        hasCustomDocs ||
+        Boolean(decrypted.openaiApiKey || decrypted.geminiApiKey || decrypted.cloudTtsApiKey)
+      ) {
+        decrypted.onboardingCompleted = true;
+      }
+    }
+
+    if (needsReencrypt) {
+      const encrypted = encryptSettingSecrets(decrypted);
+      db.prepare(
+        `INSERT INTO settings (key, value_json) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
+      ).run('app_settings', JSON.stringify(encrypted));
+    }
+
+    return decrypted;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
 }
 
-/** 局部合并并持久化应用设置到 SQLite。 */
+/** 局部合并并加密敏感密钥后持久化应用设置到 SQLite。 */
 export function saveSettings(db: DatabaseSync, partial: Partial<AppSettings>): AppSettings {
   const current = getSettings(db);
   const merged: AppSettings = { ...current, ...partial };
+  if (
+    partial.openaiApiKey !== undefined ||
+    partial.geminiApiKey !== undefined ||
+    partial.cloudTtsApiKey !== undefined
+  ) {
+    clearKeyDecryptFailureFlag();
+  }
+  const encrypted = encryptSettingSecrets(merged);
   db.prepare(
     `INSERT INTO settings (key, value_json) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
-  ).run('app_settings', JSON.stringify(merged));
+  ).run('app_settings', JSON.stringify(encrypted));
   return merged;
 }
 
@@ -275,8 +325,8 @@ export function insertDocument(
   db.prepare(
     `INSERT INTO documents (
       id, title, source_type, source_ref, blocks_json, chapters_json, word_count, sentence_count,
-      progress_ratio, last_sentence_id, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`
+      progress_ratio, last_sentence_id, last_scroll_y, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)`
   ).run(
     id,
     input.title,
@@ -301,6 +351,7 @@ export function insertDocument(
     sentenceCount,
     progressRatio: 0,
     lastSentenceId: null,
+    lastScrollY: 0,
     createdAt: now,
     updatedAt: now,
   };
@@ -311,7 +362,7 @@ export function listDocuments(db: DatabaseSync): DocumentSummary[] {
   const rows = db
     .prepare(
       `SELECT id, title, source_type, source_ref, word_count, sentence_count,
-              progress_ratio, last_sentence_id, created_at, updated_at
+              progress_ratio, last_sentence_id, last_scroll_y, created_at, updated_at
        FROM documents
        ORDER BY updated_at DESC`
     )
@@ -326,6 +377,7 @@ export function listDocuments(db: DatabaseSync): DocumentSummary[] {
     sentenceCount: Number(r.sentence_count ?? 0),
     progressRatio: Number(r.progress_ratio ?? 0),
     lastSentenceId: r.last_sentence_id ? String(r.last_sentence_id) : null,
+    lastScrollY: Number(r.last_scroll_y ?? 0),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   }));
@@ -336,7 +388,7 @@ export function getDocumentById(db: DatabaseSync, id: string): DocumentDetail | 
   const r = db
     .prepare(
       `SELECT id, title, source_type, source_ref, blocks_json, chapters_json, word_count, sentence_count,
-              progress_ratio, last_sentence_id, created_at, updated_at
+              progress_ratio, last_sentence_id, last_scroll_y, created_at, updated_at
        FROM documents WHERE id = ?`
     )
     .get(id) as Record<string, unknown> | undefined;
@@ -360,27 +412,31 @@ export function getDocumentById(db: DatabaseSync, id: string): DocumentDetail | 
     sentenceCount: Number(r.sentence_count ?? 0),
     progressRatio: Number(r.progress_ratio ?? 0),
     lastSentenceId: r.last_sentence_id ? String(r.last_sentence_id) : null,
+    lastScrollY: Number(r.last_scroll_y ?? 0),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
 }
 
-/** 更新文档阅读进度百分比与最后停留的句子 ID。 */
+/** 更新文档阅读进度百分比、最后停留句子 ID 与纵向滚动位置。 */
 export function updateDocumentProgress(
   db: DatabaseSync,
   id: string,
   progressRatio: number,
-  lastSentenceId: string | null
+  lastSentenceId: string | null,
+  lastScrollY?: number
 ): boolean {
   const now = new Date().toISOString();
   const clamped = Math.max(0, Math.min(1, progressRatio));
+  const safeScrollY =
+    typeof lastScrollY === 'number' && Number.isFinite(lastScrollY) ? Math.max(0, lastScrollY) : 0;
   const res = db
     .prepare(
       `UPDATE documents
-       SET progress_ratio = ?, last_sentence_id = ?, updated_at = ?
+       SET progress_ratio = ?, last_sentence_id = ?, last_scroll_y = ?, updated_at = ?
        WHERE id = ?`
     )
-    .run(clamped, lastSentenceId ?? null, now, id);
+    .run(clamped, lastSentenceId ?? null, safeScrollY, now, id);
   return res.changes > 0;
 }
 
@@ -418,7 +474,7 @@ export function updateDocument(
     db.prepare(
       `UPDATE documents
        SET title = ?, source_ref = ?, blocks_json = ?, chapters_json = '[]', word_count = ?, sentence_count = ?,
-           progress_ratio = 0, last_sentence_id = NULL, updated_at = ?
+           progress_ratio = 0, last_sentence_id = NULL, last_scroll_y = 0, updated_at = ?
        WHERE id = ?`
     ).run(
       nextTitle,
@@ -1049,6 +1105,203 @@ export function migrateLegacyDatabaseIfNeeded(
   return defaultPath;
 }
 
+/** 去除网页 URL 末尾的 #hash 锚点片段，用于统一统计去重后的已读子页集合。 */
+function normalizeWebUrlForVisit(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    const idx = url.indexOf('#');
+    return idx >= 0 ? url.slice(0, idx) : url;
+  }
+}
+
+/** 读取最近一次离开应用时的阅读会话（标签页、文档 ID 与网页滚动位置映射）。 */
+export function getReadingSession(db: DatabaseSync): ReadingSession {
+  const fallback: ReadingSession = {
+    tab: 'library',
+    documentId: null,
+    webUrl: '',
+    webScrollMap: {},
+    docWebMap: {},
+    updatedAt: '',
+  };
+  const row = db
+    .prepare('SELECT value_json FROM settings WHERE key = ?')
+    .get('reading_session') as { value_json: string } | undefined;
+  if (!row) return fallback;
+  try {
+    const parsed = JSON.parse(row.value_json) as Partial<ReadingSession>;
+    const validTabs = new Set<AppNavTab>(['library', 'reader', 'web', 'notes', 'bookmarks', 'settings']);
+    const tab = parsed.tab && validTabs.has(parsed.tab) ? parsed.tab : 'library';
+    const rawMap = parsed.webScrollMap && typeof parsed.webScrollMap === 'object' ? parsed.webScrollMap : {};
+    const cleanMap: Record<string, WebScrollPoint> = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+      if (k && v && typeof v.scrollY === 'number') {
+        cleanMap[k] = {
+          scrollY: Math.max(0, Number(v.scrollY) || 0),
+          scrollRatio: Math.max(0, Math.min(1, Number(v.scrollRatio) || 0)),
+          updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
+        };
+      }
+    }
+    const rawDocMap = parsed.docWebMap && typeof parsed.docWebMap === 'object' ? parsed.docWebMap : {};
+    const cleanDocMap: Record<string, DocWebPoint> = {};
+    for (const [docId, v] of Object.entries(rawDocMap)) {
+      if (
+        docId &&
+        v &&
+        typeof v.url === 'string' &&
+        /^https?:\/\//i.test(v.url) &&
+        typeof v.scrollY === 'number'
+      ) {
+        const visitedSet = new Set<string>();
+        if (Array.isArray(v.visitedUrls)) {
+          for (const rawVisited of v.visitedUrls) {
+            if (typeof rawVisited === 'string' && /^https?:\/\//i.test(rawVisited)) {
+              visitedSet.add(normalizeWebUrlForVisit(rawVisited));
+            }
+          }
+        }
+        if (visitedSet.size === 0) {
+          visitedSet.add(normalizeWebUrlForVisit(v.url));
+        }
+        const cleanTitle = typeof v.pageTitle === 'string' ? v.pageTitle.trim().slice(0, 200) : '';
+        const cleanTotalPages =
+          typeof v.totalPages === 'number' && Number.isFinite(v.totalPages) && v.totalPages >= 2
+            ? Math.min(5000, Math.round(v.totalPages))
+            : undefined;
+        cleanDocMap[docId] = {
+          url: v.url,
+          scrollY: Math.max(0, Number(v.scrollY) || 0),
+          scrollRatio: Math.max(0, Math.min(1, Number(v.scrollRatio) || 0)),
+          ...(cleanTitle ? { pageTitle: cleanTitle } : {}),
+          visitedUrls: Array.from(visitedSet).slice(-200),
+          ...(cleanTotalPages ? { totalPages: cleanTotalPages } : {}),
+          updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
+        };
+      }
+    }
+    return {
+      tab,
+      documentId: typeof parsed.documentId === 'string' && parsed.documentId ? parsed.documentId : null,
+      webUrl: typeof parsed.webUrl === 'string' ? parsed.webUrl : '',
+      webScrollMap: cleanMap,
+      docWebMap: cleanDocMap,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+/** 局部更新并持久化最近阅读会话与各网页滚动记忆点（最多保留最近 50 条 URL 与 100 篇文档记忆）。 */
+export function saveReadingSession(
+  db: DatabaseSync,
+  partial: Partial<Omit<ReadingSession, 'webScrollMap' | 'docWebMap'>> & {
+    webScrollUpdate?: { url: string; scrollY: number; scrollRatio: number };
+    docWebUpdate?: {
+      documentId: string;
+      url: string;
+      scrollY: number;
+      scrollRatio: number;
+      pageTitle?: string;
+      totalPages?: number;
+    };
+  }
+): ReadingSession {
+  const current = getReadingSession(db);
+  const now = new Date().toISOString();
+  const nextMap: Record<string, WebScrollPoint> = { ...current.webScrollMap };
+
+  if (partial.webScrollUpdate?.url && /^https?:\/\//i.test(partial.webScrollUpdate.url)) {
+    nextMap[partial.webScrollUpdate.url] = {
+      scrollY: Math.max(0, partial.webScrollUpdate.scrollY || 0),
+      scrollRatio: Math.max(0, Math.min(1, partial.webScrollUpdate.scrollRatio || 0)),
+      updatedAt: now,
+    };
+  }
+
+  // 超过 50 个网页记忆点时按最近更新时间裁掉最旧条目，避免 settings 行无限膨胀
+  const entries = Object.entries(nextMap);
+  if (entries.length > 50) {
+    entries.sort((a, b) => (b[1].updatedAt || '').localeCompare(a[1].updatedAt || ''));
+    for (const [oldKey] of entries.slice(50)) {
+      delete nextMap[oldKey];
+    }
+  }
+
+  const nextDocMap: Record<string, DocWebPoint> = { ...current.docWebMap };
+  if (
+    partial.docWebUpdate?.documentId &&
+    partial.docWebUpdate?.url &&
+    /^https?:\/\//i.test(partial.docWebUpdate.url)
+  ) {
+    const prevDoc = nextDocMap[partial.docWebUpdate.documentId];
+    const normalizedUrl = normalizeWebUrlForVisit(partial.docWebUpdate.url);
+    const visitedSet = new Set<string>(
+      prevDoc?.visitedUrls && prevDoc.visitedUrls.length > 0
+        ? prevDoc.visitedUrls
+        : prevDoc?.url
+          ? [normalizeWebUrlForVisit(prevDoc.url)]
+          : []
+    );
+    visitedSet.add(normalizedUrl);
+    const nextVisited = Array.from(visitedSet).slice(-200);
+
+    const incomingTitle =
+      typeof partial.docWebUpdate.pageTitle === 'string'
+        ? partial.docWebUpdate.pageTitle.trim().slice(0, 200)
+        : '';
+    const samePageAsPrev = prevDoc ? normalizeWebUrlForVisit(prevDoc.url) === normalizedUrl : false;
+    const nextTitle = incomingTitle || (samePageAsPrev ? prevDoc?.pageTitle || '' : '');
+
+    const incomingTotal =
+      typeof partial.docWebUpdate.totalPages === 'number' &&
+      Number.isFinite(partial.docWebUpdate.totalPages) &&
+      partial.docWebUpdate.totalPages >= 2
+        ? Math.min(5000, Math.round(partial.docWebUpdate.totalPages))
+        : 0;
+    const nextTotalPages = Math.max(prevDoc?.totalPages ?? 0, incomingTotal);
+
+    nextDocMap[partial.docWebUpdate.documentId] = {
+      url: partial.docWebUpdate.url,
+      scrollY: Math.max(0, partial.docWebUpdate.scrollY || 0),
+      scrollRatio: Math.max(0, Math.min(1, partial.docWebUpdate.scrollRatio || 0)),
+      ...(nextTitle ? { pageTitle: nextTitle } : {}),
+      visitedUrls: nextVisited,
+      ...(nextTotalPages >= 2 ? { totalPages: nextTotalPages } : {}),
+      updatedAt: now,
+    };
+  }
+
+  // 超过 100 篇书架网页文档记忆时裁掉最旧条目，避免 settings 行无限膨胀
+  const docEntries = Object.entries(nextDocMap);
+  if (docEntries.length > 100) {
+    docEntries.sort((a, b) => (b[1].updatedAt || '').localeCompare(a[1].updatedAt || ''));
+    for (const [oldDocId] of docEntries.slice(100)) {
+      delete nextDocMap[oldDocId];
+    }
+  }
+
+  const validTabs = new Set<AppNavTab>(['library', 'reader', 'web', 'notes', 'bookmarks', 'settings']);
+  const next: ReadingSession = {
+    tab: partial.tab && validTabs.has(partial.tab) ? partial.tab : current.tab,
+    documentId: partial.documentId !== undefined ? partial.documentId : current.documentId,
+    webUrl: partial.webUrl !== undefined ? partial.webUrl : current.webUrl,
+    webScrollMap: nextMap,
+    docWebMap: nextDocMap,
+    updatedAt: now,
+  };
+
+  db.prepare(
+    `INSERT INTO settings (key, value_json) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
+  ).run('reading_session', JSON.stringify(next));
+  return next;
+}
+
 /** 获取进程级共享 SQLite 数据库实例（首次启动自动将旧版数据库无损迁移为 syntaxdesk.db）。 */
 export function getDb(): DatabaseSync {
   if (!sharedDb) {
@@ -1063,4 +1316,16 @@ export function getDb(): DatabaseSync {
     }
   }
   return sharedDb;
+}
+
+/** 主动关闭进程级共享数据库连接（供优雅重启或测试清理使用）。 */
+export function closeSharedDb(): void {
+  if (sharedDb) {
+    try {
+      sharedDb.close();
+    } catch {
+      // ignore close errors
+    }
+    sharedDb = null;
+  }
 }
