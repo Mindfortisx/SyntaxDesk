@@ -5,6 +5,19 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-03
+
+### Added
+- **跨重启与书架网页阅读记忆体系**：纯文本阅读器自动记忆滚动坐标与锚点句；原网页伴读支持文档级子页面续读、内部滚动容器（ReadTheDocs/Sphinx/VitePress 等）捕获与多阶段定位，并自动探测文档站侧边栏目录总页数以估算整站阅读进度。
+- **全新暖纸三栏品牌图标**：更新桌面端应用图标（`build/icon.png`）与网页端 `favicon.svg` / `icon-192.png`。
+- **数据库存储配置、密钥加密与备份恢复**：支持桌面端切换数据存储目录（迁移/挂载已有库）、系统钥匙串 `safeStorage` 落盘加密与跨机安全降级、`scrypt + AES-256-GCM` 口令加密 `.sdbackup` 导出/跨机导入（零密钥残留 + 导入前回滚快照）与每日 7 份自动轮转备份。
+- **零门槛上手与本地大模型支持**：新增 3 步新手向导、Ollama/LM Studio 本机端点免填 Key 自动检测、示范文章离线精析样例及主流模型服务商预设。
+- **发布前门禁审计脚本**：新增 `pnpm run audit:release`，自动核查严格 TS 无用代码、字体合规、后端路由清单、全仓函数中文注释覆盖、依赖 License 与生产依赖 CVE。
+
+### Fixed
+- 修复 Electron `<webview>` 因 `src` 跟随实时 URL 引发重复加载报错 `ERR_ABORTED (-3)`。
+- 修复返回书架后重进网页文档回到入口页顶部的问题。
+
 ## [0.1.4] - 2026-12-01
 
 ### Added
