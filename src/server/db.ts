@@ -51,6 +51,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   shortcutToggleNotes: 'Mod+J',
   onboardingCompleted: false,
   readerTipsDismissed: false,
+  lastUpdateCheckAt: '',
+  skippedUpdateVersion: '',
 };
 
 const SAMPLE_ARTICLE_TITLE = 'How Deep Reading Reshapes Analytical Thinking';

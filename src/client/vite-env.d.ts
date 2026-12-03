@@ -7,6 +7,8 @@ export interface SyntaxDeskDesktopBridge {
   saveBackupFile?: (defaultName?: string, encrypted?: boolean) => Promise<string | null>;
   selectBackupFile?: () => Promise<string | null>;
   openInFolder?: (targetPath: string) => Promise<boolean>;
+  openInstaller?: (targetPath: string) => Promise<{ ok: boolean; action?: 'open' | 'reveal' }>;
+  openExternal?: (url: string) => Promise<boolean>;
   relaunchApp?: () => Promise<boolean>;
 }
 

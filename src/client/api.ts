@@ -18,6 +18,8 @@ import type {
   StorageInfo,
   StorageSwitchResult,
   TermGlossaryItem,
+  UpdateCheckResult,
+  UpdateDownloadStatus,
   VocabFilterLevel,
   VocabItem,
 } from '../shared/types.js';
@@ -479,11 +481,14 @@ export const api = {
     URL.revokeObjectURL(url);
   },
 
-  /** 读取工作台配置、本地词典统计信息与运行操作系统平台。 */
+  /** 读取工作台配置、本地词典统计信息、运行操作系统平台与当前版本号。 */
   getSettings() {
-    return requestJson<{ settings: AppSettings; dict: DictStats; platform?: string }>(
-      '/api/settings'
-    );
+    return requestJson<{
+      settings: AppSettings;
+      dict: DictStats;
+      platform?: string;
+      appVersion?: string;
+    }>('/api/settings');
   },
 
   /** 局部更新并持久化工作台配置。 */
@@ -624,5 +629,31 @@ export const api = {
       engine: res.headers.get('X-TTS-Engine') || 'edge',
       cached: res.headers.get('X-TTS-Cached') === '1',
     };
+  },
+
+  /** 检查 GitHub Releases 是否有更新版本并匹配当前平台安装包。 */
+  checkUpdate(manual = false) {
+    return requestJson<UpdateCheckResult>(`/api/update/check${manual ? '?manual=1' : ''}`);
+  },
+
+  /** 启动受控更新下载任务（自动创建升级前数据库快照并校验 SHA-256）。 */
+  startUpdateDownload(payload?: { assetName?: string; useMirror?: boolean }) {
+    return requestJson<UpdateDownloadStatus>('/api/update/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+
+  /** 轮询当前更新安装包的实时下载与校验进度。 */
+  getUpdateDownloadStatus() {
+    return requestJson<UpdateDownloadStatus>('/api/update/download-status');
+  },
+
+  /** 取消正在进行的更新安装包下载任务。 */
+  cancelUpdateDownload() {
+    return requestJson<UpdateDownloadStatus>('/api/update/download-cancel', {
+      method: 'POST',
+    });
   },
 };

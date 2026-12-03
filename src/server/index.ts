@@ -97,6 +97,14 @@ import {
   sanitizeNoteFilename,
 } from './services/notes.js';
 import { CLOUD_TTS_VOICES, EDGE_VOICES, synthesizeSpeech } from './services/tts.js';
+import {
+  cancelUpdateDownload,
+  checkLatestRelease,
+  getUpdateDownloadStatus,
+  resolveAppArch,
+  resolveAppVersion,
+  startUpdateDownload,
+} from './services/updater.js';
 import { extractLocalVocab } from './services/vocab.js';
 
 const ALLOWED_CORS_ORIGIN_RE =
@@ -848,6 +856,7 @@ export function createApp(
       settings: getSettings(db),
       dict: getDictStats(db),
       platform: process.platform,
+      appVersion: resolveAppVersion(),
     });
   });
 
@@ -1066,6 +1075,53 @@ export function createApp(
       const message = err instanceof Error ? err.message : 'TTS 合成失败';
       return c.json({ error: message, fallback: 'browser' }, 502);
     }
+  });
+
+  app.get('/api/update/check', async (c) => {
+    try {
+      const manual = c.req.query('manual') === '1';
+      const result = await checkLatestRelease({
+        currentVersion: resolveAppVersion(),
+        platform: process.platform,
+        arch: resolveAppArch(),
+        timeoutMs: manual ? 10000 : 5000,
+      });
+      saveSettings(db, { lastUpdateCheckAt: result.checkedAt });
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '检查更新失败';
+      return c.json({ error: message }, 502);
+    }
+  });
+
+  app.post('/api/update/download', async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        assetName?: string;
+        useMirror?: boolean;
+      };
+      const status = await startUpdateDownload({
+        db,
+        dataDir: resolveActiveDataDir(),
+        currentVersion: resolveAppVersion(),
+        platform: process.platform,
+        arch: resolveAppArch(),
+        assetName: typeof body.assetName === 'string' ? body.assetName.trim() || undefined : undefined,
+        useMirror: Boolean(body.useMirror),
+      });
+      return c.json(status);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '启动更新下载失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.get('/api/update/download-status', (c) => {
+    return c.json(getUpdateDownloadStatus());
+  });
+
+  app.post('/api/update/download-cancel', (c) => {
+    return c.json(cancelUpdateDownload());
   });
 
   const staticDir = options?.staticDir;

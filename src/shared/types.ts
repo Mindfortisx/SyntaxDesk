@@ -225,6 +225,8 @@ export interface AppSettings {
   shortcutToggleNotes: string;
   onboardingCompleted?: boolean;
   readerTipsDismissed?: boolean;
+  lastUpdateCheckAt?: string;
+  skippedUpdateVersion?: string;
 }
 
 export type AppNavTab = 'library' | 'reader' | 'web' | 'notes' | 'bookmarks' | 'settings';
@@ -335,4 +337,45 @@ export interface NoteUpdateInput {
   documentTitle?: string;
   sourceUrl?: string;
   tags?: string[];
+}
+
+export interface UpdateAssetInfo {
+  name: string;
+  size: number;
+  downloadUrl: string;
+  sha256: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseNotes: string;
+  publishedAt: string;
+  htmlUrl: string;
+  matchedAsset: UpdateAssetInfo | null;
+  fallbackAssets: UpdateAssetInfo[];
+  checkedAt: string;
+}
+
+export type UpdateDownloadState =
+  | 'idle'
+  | 'backing_up'
+  | 'downloading'
+  | 'verifying'
+  | 'completed'
+  | 'error'
+  | 'cancelled';
+
+export interface UpdateDownloadStatus {
+  state: UpdateDownloadState;
+  version: string | null;
+  fileName: string | null;
+  filePath: string | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  backupFileName: string | null;
+  usedMirror: boolean;
+  error: string | null;
 }

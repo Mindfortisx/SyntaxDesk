@@ -39,11 +39,24 @@ function resolvePackagedServerEntry() {
   return rawEntry;
 }
 
+/** 解析当前桌面端实际生效的数据目录路径。 */
+function resolveActiveDesktopDataDir() {
+  const defaultDataDir = path.join(app.getPath('userData'), 'data');
+  return (
+    process.env.SYNTAXDESK_DATA_DIR ||
+    process.env.DOCSYNTAX_DATA_DIR ||
+    readDesktopConfiguredDataDir() ||
+    defaultDataDir
+  );
+}
+
 /** 在桌面独立打包模式下启动内嵌 Hono 后端与静态前端托管服务，并接入系统钥匙串加密。 */
 async function startEmbeddedBackend() {
   const defaultDataDir = path.join(app.getPath('userData'), 'data');
   process.env.SYNTAXDESK_STORAGE_CONFIG_PATH = getDesktopStorageConfigPath();
   process.env.SYNTAXDESK_DEFAULT_DATA_DIR = defaultDataDir;
+  process.env.SYNTAXDESK_APP_VERSION = app.getVersion();
+  process.env.SYNTAXDESK_ARCH = process.arch;
 
   if (!process.env.SYNTAXDESK_DATA_DIR && !process.env.DOCSYNTAX_DATA_DIR) {
     process.env.SYNTAXDESK_DATA_DIR = readDesktopConfiguredDataDir() || defaultDataDir;
@@ -129,6 +142,52 @@ function registerDesktopIpcHandlers() {
       shell.showItemInFolder(resolved);
     }
     return true;
+  });
+
+  ipcMain.handle('syntaxdesk:open-installer', async (_event, targetPath) => {
+    if (typeof targetPath !== 'string' || !targetPath.trim()) return { ok: false };
+    const updatesDir = path.resolve(resolveActiveDesktopDataDir(), 'updates');
+    const resolved = path.resolve(targetPath.trim());
+    const rel = path.relative(updatesDir, resolved);
+    if (
+      !rel ||
+      rel.startsWith('..') ||
+      path.isAbsolute(rel) ||
+      !/\.(dmg|exe|AppImage|deb)$/i.test(resolved)
+    ) {
+      return { ok: false };
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      return { ok: false };
+    }
+    if (process.platform === 'linux') {
+      shell.showItemInFolder(resolved);
+      return { ok: true, action: 'reveal' };
+    }
+    const errMsg = await shell.openPath(resolved);
+    if (errMsg) {
+      shell.showItemInFolder(resolved);
+      return { ok: true, action: 'reveal' };
+    }
+    return { ok: true, action: 'open' };
+  });
+
+  ipcMain.handle('syntaxdesk:open-external', async (_event, rawUrl) => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (
+        parsed.protocol !== 'https:' ||
+        parsed.hostname.toLowerCase() !== 'github.com' ||
+        !/^\/mindfortisx\/syntaxdesk(\/|$)/i.test(parsed.pathname)
+      ) {
+        return false;
+      }
+      await shell.openExternal(parsed.toString());
+      return true;
+    } catch {
+      return false;
+    }
   });
 
   ipcMain.handle('syntaxdesk:relaunch-app', async () => {

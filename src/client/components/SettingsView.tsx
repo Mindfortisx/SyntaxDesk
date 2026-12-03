@@ -4,6 +4,7 @@ import {
   Compass,
   Database,
   Download,
+  ExternalLink,
   FolderOpen,
   HardDrive,
   History,
@@ -16,6 +17,7 @@ import {
   Save,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Upload,
   Volume2,
   X,
@@ -35,6 +37,7 @@ import type {
   MasteredWordItem,
   OcrMode,
   StorageInfo,
+  UpdateCheckResult,
   VocabFilterLevel,
 } from '../../shared/types.js';
 import { api } from '../api.js';
@@ -50,9 +53,12 @@ interface SettingsViewProps {
   settings: AppSettings;
   dictStats: DictStats;
   platform?: string;
+  appVersion?: string;
   onSaveSettings: (partial: Partial<AppSettings>) => Promise<void>;
   onRefreshDictStats: () => Promise<void>;
   onOpenOnboarding?: () => void;
+  onOpenUpdateModal?: (info: UpdateCheckResult) => void;
+  onUpdateCheckCompleted?: (checkedAt: string) => void;
 }
 
 const ANALYSIS_MODES: Array<{
@@ -87,14 +93,17 @@ const ANALYSIS_MODES: Array<{
   },
 ];
 
-/** 工作台设置页面：管理分析节奏、TTS/大模型参数、OCR 引擎、快捷键配置与本地词库。 */
+/** 工作台设置页面：管理分析节奏、TTS/大模型参数、OCR 引擎、快捷键配置、软件更新与本地词库。 */
 export function SettingsView({
   settings,
   dictStats,
   platform,
+  appVersion = '0.1.6',
   onSaveSettings,
   onRefreshDictStats,
   onOpenOnboarding,
+  onOpenUpdateModal,
+  onUpdateCheckCompleted,
 }: SettingsViewProps) {
   const activePlatform =
     platform || (typeof window !== 'undefined' ? window.syntaxdeskDesktop?.platform : '') || '';
@@ -131,6 +140,12 @@ export function SettingsView({
   const [importBusy, setImportBusy] = useState(false);
   const [storageFeedback, setStorageFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const importFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateFeedback, setUpdateFeedback] = useState<{
+    ok: boolean;
+    text: string;
+    releaseUrl?: string;
+  } | null>(null);
 
   const lastSyncedSettingsRef = useRef<AppSettings>(settings);
   const recordingBoxRef = useRef<HTMLDivElement | null>(null);
@@ -1319,6 +1334,101 @@ export function SettingsView({
             }`}
           >
             {storageFeedback.text}
+          </div>
+        )}
+      </section>
+
+      {/* 版本与软件更新 */}
+      <section className="rounded-2xl border border-stone-200 bg-white p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-stone-900">版本与软件更新</h3>
+              <span className="rounded-md bg-stone-100 px-2 py-0.5 font-mono text-[11px] font-medium text-stone-700">
+                v{appVersion}
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-stone-500">
+              自动每 24 小时后台静默检测一次，下载更新前会自动备份当前数据库快照。
+              {settings.lastUpdateCheckAt &&
+              !Number.isNaN(Date.parse(settings.lastUpdateCheckAt)) ? (
+                <span className="ml-1 text-stone-400">
+                  上次检查：{new Date(settings.lastUpdateCheckAt).toLocaleString('zh-CN')}
+                </span>
+              ) : (
+                <span className="ml-1 text-stone-400">尚未检查</span>
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={checkingUpdate}
+            onClick={async () => {
+              setCheckingUpdate(true);
+              setUpdateFeedback(null);
+              try {
+                const res = await api.checkUpdate(true);
+                onUpdateCheckCompleted?.(res.checkedAt);
+                if (res.hasUpdate) {
+                  setUpdateFeedback({
+                    ok: true,
+                    text: `发现新版本 v${res.latestVersion}，已为你打开更新窗口。`,
+                  });
+                  onOpenUpdateModal?.(res);
+                } else {
+                  setUpdateFeedback({
+                    ok: true,
+                    text: `当前已是最新版本（v${res.currentVersion}）。`,
+                  });
+                }
+              } catch (err) {
+                setUpdateFeedback({
+                  ok: false,
+                  text:
+                    err instanceof Error
+                      ? `${err.message}，可前往 GitHub Releases 页面手动查看。`
+                      : '检查更新失败，请检查网络连接或前往 GitHub Releases 页面手动查看。',
+                  releaseUrl: 'https://github.com/Mindfortisx/SyntaxDesk/releases/latest',
+                });
+              } finally {
+                setCheckingUpdate(false);
+              }
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-xs font-medium text-stone-800 hover:bg-stone-100 disabled:opacity-60"
+          >
+            {checkingUpdate ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5 text-amber-600" />
+            )}
+            {checkingUpdate ? '正在检查…' : '立即检查更新'}
+          </button>
+        </div>
+
+        {updateFeedback && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-xs ${
+              updateFeedback.ok ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-700'
+            }`}
+          >
+            <span>{updateFeedback.text}</span>
+            {updateFeedback.releaseUrl && (
+              <button
+                type="button"
+                onClick={async () => {
+                  const targetUrl = updateFeedback.releaseUrl!;
+                  if (isDesktop && window.syntaxdeskDesktop?.openExternal) {
+                    const ok = await window.syntaxdeskDesktop.openExternal(targetUrl);
+                    if (ok) return;
+                  }
+                  window.open(targetUrl, '_blank', 'noopener,noreferrer');
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+              >
+                <ExternalLink className="h-3 w-3" />
+                打开 Releases 页面
+              </button>
+            )}
           </div>
         )}
       </section>

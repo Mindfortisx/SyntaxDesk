@@ -12,6 +12,10 @@ contextBridge.exposeInMainWorld('syntaxdeskDesktop', {
   selectBackupFile: () => ipcRenderer.invoke('syntaxdesk:select-backup-file'),
   /** 在系统文件管理器中打开指定文件夹或定位文件。 */
   openInFolder: (targetPath) => ipcRenderer.invoke('syntaxdesk:open-in-folder', targetPath),
+  /** 在更新目录白名单内拉起已校验通过的安装包或在文件管理器中定位。 */
+  openInstaller: (targetPath) => ipcRenderer.invoke('syntaxdesk:open-installer', targetPath),
+  /** 在系统默认浏览器中打开 SyntaxDesk 官方 GitHub 链接。 */
+  openExternal: (url) => ipcRenderer.invoke('syntaxdesk:open-external', url),
   /** 安全关闭内嵌库与服务后重启桌面应用。 */
   relaunchApp: () => ipcRenderer.invoke('syntaxdesk:relaunch-app'),
 });

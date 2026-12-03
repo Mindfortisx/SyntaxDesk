@@ -22,6 +22,7 @@ const HEADER_LEN = MAGIC_HEADER.length + 1 + SALT_LEN + IV_LEN + TAG_LEN;
 const SCRYPT_PARAMS = { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
 const AUTO_BACKUP_RE = /^auto-(\d{4}-\d{2}-\d{2})\.db$/;
+const PRE_UPDATE_BACKUP_RE = /^pre-update-v[0-9A-Za-z._-]+-\d{8}-\d{6}(?:-\d+)?\.db$/;
 
 /** 转义 SQLite 字符串字面量单引号，安全拼接路径型 PRAGMA / VACUUM 参数。 */
 function quoteSqlString(val: string): string {
@@ -34,6 +35,17 @@ function formatLocalDay(d = new Date()): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+/** 获取指定日期的 YYYYMMDD-HHmmss 本地紧凑时间戳。 */
+function formatCompactTimestamp(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${y}${m}${day}-${hh}${mm}${ss}`;
 }
 
 /** 删除指定路径及其伴生 WAL/SHM 文件。 */
@@ -370,6 +382,85 @@ export function listAutoBackups(dataDir: string): AutoBackupEntry[] {
   }
   entries.sort((a, b) => b.fileName.localeCompare(a.fileName));
   return entries;
+}
+
+/** 从升级前快照文件名中提取 YYYYMMDD-HHmmss 时间戳键用于稳定降序排列。 */
+function extractPreUpdateSortKey(fileName: string): string {
+  const m = fileName.match(/-(\d{8}-\d{6}(?:-\d+)?)\.db$/);
+  return m ? m[1] : fileName;
+}
+
+/** 列出升级前安全快照目录中的所有合法脱敏快照（按快照时间戳降序）。 */
+export function listPreUpdateBackups(dataDir: string): AutoBackupEntry[] {
+  const preUpdateDir = path.join(dataDir, 'backups', 'pre-update');
+  if (!fs.existsSync(preUpdateDir)) return [];
+
+  const rows: Array<AutoBackupEntry & { mtimeMs: number; sortKey: string }> = [];
+  for (const name of fs.readdirSync(preUpdateDir)) {
+    if (!PRE_UPDATE_BACKUP_RE.test(name)) continue;
+    const full = path.join(preUpdateDir, name);
+    try {
+      const st = fs.statSync(full);
+      if (!st.isFile()) continue;
+      rows.push({
+        fileName: name,
+        sizeBytes: st.size,
+        createdAt: st.mtime.toISOString(),
+        mtimeMs: st.mtimeMs,
+        sortKey: extractPreUpdateSortKey(name),
+      });
+    } catch {
+      // ignore transient stat error
+    }
+  }
+  rows.sort(
+    (a, b) =>
+      b.sortKey.localeCompare(a.sortKey) ||
+      b.mtimeMs - a.mtimeMs ||
+      b.fileName.localeCompare(a.fileName)
+  );
+  return rows.map(({ fileName, sizeBytes, createdAt }) => ({ fileName, sizeBytes, createdAt }));
+}
+
+/** 在开始更新前自动生成一份脱敏数据库快照，并滚动仅保留最近 N 份（默认 3 份）。 */
+export function ensurePreUpdateBackup(
+  db: DatabaseSync,
+  dataDir: string,
+  currentVersion: string,
+  keepCount = 3,
+  dateOverride?: Date
+): AutoBackupEntry {
+  const preUpdateDir = path.join(dataDir, 'backups', 'pre-update');
+  ensureSecureDir(preUpdateDir);
+
+  const safeVer =
+    (currentVersion || '0.0.0').replace(/^v/i, '').replace(/[^0-9A-Za-z._-]/g, '') || '0.0.0';
+  const stamp = formatCompactTimestamp(dateOverride);
+  let fileName = `pre-update-v${safeVer}-${stamp}.db`;
+  let targetPath = path.join(preUpdateDir, fileName);
+  let seq = 1;
+  while (fs.existsSync(targetPath)) {
+    fileName = `pre-update-v${safeVer}-${stamp}-${seq}.db`;
+    targetPath = path.join(preUpdateDir, fileName);
+    seq += 1;
+  }
+
+  createSanitizedSnapshot(db, targetPath, { keepSecrets: false });
+
+  const allEntries = listPreUpdateBackups(dataDir);
+  if (allEntries.length > keepCount) {
+    for (const stale of allEntries.slice(keepCount)) {
+      if (stale.fileName === fileName) continue;
+      removeDbWithSidecars(path.join(preUpdateDir, stale.fileName));
+    }
+  }
+
+  const stat = fs.statSync(targetPath);
+  return {
+    fileName,
+    sizeBytes: stat.size,
+    createdAt: stat.mtime.toISOString(),
+  };
 }
 
 /** 从指定日期的自动快照回滚恢复数据库（严格阻断文件名路径穿越）。 */

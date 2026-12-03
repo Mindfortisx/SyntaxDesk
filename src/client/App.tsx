@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   BookMarked,
   BookOpenCheck,
   Compass,
@@ -16,6 +17,7 @@ import type {
   DocumentDetail,
   DocumentSummary,
   NoteItem,
+  UpdateCheckResult,
   WebScrollPoint,
 } from '../shared/types.js';
 import { api } from './api.js';
@@ -25,6 +27,7 @@ import { NotesLibraryView } from './components/NotesLibraryView.js';
 import { OnboardingModal } from './components/OnboardingModal.js';
 import { ReaderView } from './components/ReaderView.js';
 import { SettingsView } from './components/SettingsView.js';
+import { UpdateModal } from './components/UpdateModal.js';
 import { WebBrowserReader } from './components/WebBrowserReader.js';
 
 /** 去掉网页网址末尾的 #hash 锚点片段，用于客户端去重统计已读网页数。 */
@@ -57,6 +60,7 @@ export function App() {
   const [focusSentenceId, setFocusSentenceId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [serverPlatform, setServerPlatform] = useState<string>('');
+  const [appVersion, setAppVersion] = useState<string>('0.1.6');
   const [dueCount, setDueCount] = useState<number>(0);
   const [dictStats, setDictStats] = useState<DictStats>({
     totalCount: 0,
@@ -64,8 +68,12 @@ export function App() {
     source: 'empty',
   });
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
   const onboardingCheckedRef = useRef(false);
+  const updateAutoCheckedRef = useRef(false);
+  const updateTimerRef = useRef<number | null>(null);
 
   /** 拉取书架中的所有文档摘要列表。 */
   const refreshDocuments = useCallback(async () => {
@@ -74,13 +82,16 @@ export function App() {
     return res.documents;
   }, []);
 
-  /** 刷新工作台配置、本地词典统计与服务器平台标识。 */
+  /** 刷新工作台配置、本地词典统计、服务器平台标识与当前版本号。 */
   const refreshSettings = useCallback(async () => {
     const res = await api.getSettings();
     setSettings(res.settings);
     setDictStats(res.dict);
     if (res.platform) {
       setServerPlatform(res.platform);
+    }
+    if (res.appVersion) {
+      setAppVersion(res.appVersion);
     }
     return res.settings;
   }, []);
@@ -146,6 +157,31 @@ export function App() {
             setShowOnboarding(true);
           }
         }
+        if (loadedSettings && !updateAutoCheckedRef.current) {
+          updateAutoCheckedRef.current = true;
+          const lastCheckMs = loadedSettings.lastUpdateCheckAt
+            ? Date.parse(loadedSettings.lastUpdateCheckAt)
+            : Number.NaN;
+          const shouldAutoCheck =
+            !Number.isFinite(lastCheckMs) || Date.now() - lastCheckMs >= 24 * 60 * 60 * 1000;
+          if (shouldAutoCheck) {
+            updateTimerRef.current = window.setTimeout(() => {
+              api
+                .checkUpdate(false)
+                .then((res) => {
+                  setSettings((prev) =>
+                    prev ? { ...prev, lastUpdateCheckAt: res.checkedAt } : prev
+                  );
+                  if (res.hasUpdate) {
+                    setUpdateInfo(res);
+                  }
+                })
+                .catch(() => {
+                  // 静默检查失败时不打扰用户正常阅读
+                });
+            }, 2500);
+          }
+        }
         if (sessionRes?.session?.webScrollMap) {
           setWebScrollMap(sessionRes.session.webScrollMap);
         }
@@ -181,6 +217,12 @@ export function App() {
       });
 
     void refreshDueCount();
+    return () => {
+      if (updateTimerRef.current !== null) {
+        window.clearTimeout(updateTimerRef.current);
+        updateTimerRef.current = null;
+      }
+    };
   }, [isDesktop, refreshDocuments, refreshSettings, refreshDueCount, openDocument]);
 
   // 会话就绪后，持续将当前阅读标签、文章 ID 或网页地址同步至 SQLite 供重启直达恢复
@@ -476,6 +518,17 @@ export function App() {
                 : `${settings.openaiModel}`}
             </span>
           )}
+          {updateInfo?.hasUpdate &&
+            updateInfo.latestVersion !== settings?.skippedUpdateVersion && (
+              <button
+                type="button"
+                onClick={() => setShowUpdateModal(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition hover:border-amber-400 hover:bg-amber-100"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5 text-amber-600" />
+                发现新版 v{updateInfo.latestVersion}
+              </button>
+            )}
           <button
             type="button"
             onClick={() => setShowOnboarding(true)}
@@ -603,11 +656,20 @@ export function App() {
           settings={settings}
           dictStats={dictStats}
           platform={serverPlatform}
+          appVersion={appVersion}
           onSaveSettings={handleSaveSettings}
           onRefreshDictStats={async () => {
             await refreshSettings();
           }}
           onOpenOnboarding={() => setShowOnboarding(true)}
+          onOpenUpdateModal={(info) => {
+            setUpdateInfo(info);
+            setShowUpdateModal(true);
+            setSettings((prev) => (prev ? { ...prev, lastUpdateCheckAt: info.checkedAt } : prev));
+          }}
+          onUpdateCheckCompleted={(checkedAt) => {
+            setSettings((prev) => (prev ? { ...prev, lastUpdateCheckAt: checkedAt } : prev));
+          }}
         />
       )}
 
@@ -624,6 +686,17 @@ export function App() {
           onClose={() => setShowOnboarding(false)}
         />
       )}
+
+      <UpdateModal
+        open={showUpdateModal}
+        updateInfo={updateInfo}
+        isDesktop={isDesktop}
+        platform={serverPlatform}
+        onSkipVersion={async (version) => {
+          await handleSaveSettings({ skippedUpdateVersion: version });
+        }}
+        onClose={() => setShowUpdateModal(false)}
+      />
     </div>
   );
 }
