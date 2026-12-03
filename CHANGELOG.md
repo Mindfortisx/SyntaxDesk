@@ -5,6 +5,13 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-03
+
+### Added
+- **应用内更新检测与一键下载安装**：启动后每 24 小时后台静默检查 GitHub Releases 新版本（失败不打扰阅读），顶栏展示柔和琥珀色新版提醒胶囊，支持「忽略此版本」与设置页「版本与软件更新」手动即时检测。
+- **升级前自动脱敏快照与 SHA-256 完整性校验**：开始下载更新包前自动在 `backups/pre-update/` 生成脱敏数据库快照（滚动保留最新 3 份）；支持按系统与架构自动匹配官方安装包、国内镜像加速开关、流式进度条与取消下载、文件体积与 SHA-256 哈希校验（不匹配立即拦截并清理残留文件）以及已校验包本地复用。
+- **桌面端白名单安全拉起安装向导**：新增受控 Electron IPC 通道，仅允许打开更新目录内的合法安装包及官方 GitHub 发布页外链，支持一键拉起安装向导、定位安装包目录与浏览器兜底下载。
+
 ## [0.1.5] - 2026-12-03
 
 ### Added
