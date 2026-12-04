@@ -89,7 +89,7 @@ export function resolveAppVersion(): string {
       // 忽略损坏或无权限的候选 package.json
     }
   }
-  return '0.1.6';
+  return '0.1.7';
 }
 
 /** 解析当前运行架构标识，优先读取桌面端环境变量。 */
