@@ -6,7 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import JSZip from 'jszip';
+import { parseHTML } from 'linkedom';
 import { createApp } from '../src/server/index.js';
 import {
   DEFAULT_SETTINGS,
@@ -44,14 +46,38 @@ import {
   parsePdfBuffer,
   renderPdfPagesForCloudOcr,
 } from '../src/server/services/docParsers.js';
+import {
+  REGION_OCR_MAX_BYTES,
+  decodeAndValidateRegionImage,
+  extractPlainTextForWorkbench,
+  recognizeRegionImage,
+} from '../src/server/services/regionOcr.js';
 import { splitIntoChunks } from '../src/server/services/translate.js';
 import {
+  DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
   DEFAULT_SHORTCUT_TOGGLE_NOTES,
+  DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR,
+  DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
   eventToShortcut,
   formatShortcutDisplay,
   matchesShortcut,
   normalizeShortcut,
 } from '../src/shared/shortcuts.js';
+import {
+  WORKBENCH_PRESETS,
+  computePanePixelWidths,
+  getSidePaneGroups,
+  movePaneInOrder,
+  normalizeLayoutState,
+  resizeAdjacentPanes,
+  setNotesDockMode,
+} from '../src/shared/workbenchLayout.js';
+import {
+  extractNoteSiteKey,
+  insertWebPageMarkerAtCursor,
+  renderSafeMarkdownWithLines,
+  upsertWebPageMarker,
+} from '../src/client/utils/markdown.js';
 import { computeSm2NextState } from '../src/shared/srsMath.js';
 import {
   assertSafePublicUrl,
@@ -1380,6 +1406,381 @@ test('Term glossary overrides misleading generic dict meaning (LLMs != 法学硕
   });
   assert.equal(delResp.status, 200);
   assert.deepEqual(await delResp.json(), { ok: true });
+
+  db.close();
+});
+
+test('workbench shortcuts default normalization, matching, and settings persistence', () => {
+  assert.equal(normalizeShortcut(DEFAULT_SHORTCUT_TOGGLE_SIDEBARS), 'Mod+\\');
+  assert.equal(normalizeShortcut(DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR), 'Mod+[');
+  assert.equal(normalizeShortcut(DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR), 'Mod+]');
+
+  assert.equal(
+    matchesShortcut(
+      { key: '\\', code: 'Backslash', metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+      DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
+      true
+    ),
+    true
+  );
+  assert.equal(
+    matchesShortcut(
+      { key: '[', code: 'BracketLeft', metaKey: false, ctrlKey: true, altKey: false, shiftKey: false },
+      DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
+      false
+    ),
+    true
+  );
+  assert.equal(formatShortcutDisplay(DEFAULT_SHORTCUT_TOGGLE_SIDEBARS, true), '⌘\\');
+  assert.equal(formatShortcutDisplay(DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR, false), 'Ctrl+]');
+
+  const db = createDatabase(':memory:');
+  const initial = getSettings(db);
+  assert.equal(initial.shortcutToggleSidebars, DEFAULT_SHORTCUT_TOGGLE_SIDEBARS);
+  assert.equal(initial.shortcutToggleLeftSidebar, DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR);
+  assert.equal(initial.shortcutToggleRightSidebar, DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR);
+
+  const saved = saveSettings(db, { shortcutToggleSidebars: 'Mod+Shift+B' });
+  assert.equal(saved.shortcutToggleSidebars, 'Mod+Shift+B');
+  db.close();
+});
+
+test('workbench layout ordering, notes docking, 45% resize cap, and narrow viewport protection', () => {
+  const base = normalizeLayoutState(null);
+  assert.deepEqual(base.rowOrder, ['vocab', 'reader', 'grammar']);
+  assert.equal(base.notesDock, 'bottom');
+
+  // 切换笔记停靠位并自由排布顺序
+  const dockedRight = setNotesDockMode(base, 'right');
+  assert.equal(dockedRight.notesDock, 'right');
+  assert.deepEqual(dockedRight.rowOrder, ['vocab', 'reader', 'notes', 'grammar']);
+
+  const reordered = movePaneInOrder(dockedRight.rowOrder, 'vocab', 'grammar');
+  assert.deepEqual(reordered, ['reader', 'notes', 'grammar', 'vocab']);
+  const groups = getSidePaneGroups(reordered);
+  assert.deepEqual(groups.leftPanes, []);
+  assert.deepEqual(groups.rightPanes, ['notes', 'grammar', 'vocab']);
+
+  // 大尺寸屏幕（2560px）允许单侧拉至最高 45%（1152px），相邻同侧辅栏互调此消彼长
+  const wideWidths = computePanePixelWidths({
+    containerWidth: 2560,
+    rowOrder: ['vocab', 'reader', 'grammar', 'notes'],
+    ratios: { vocab: 0.45, grammar: 0.20, notes: 0.20 },
+    leftCollapsed: false,
+    rightCollapsed: false,
+    notesOpen: true,
+    notesDock: 'right',
+  });
+  assert.equal(wideWidths.widths.vocab, Math.floor(2560 * 0.45));
+
+  const nextRatios = resizeAdjacentPanes({
+    leftId: 'grammar',
+    rightId: 'notes',
+    deltaX: 100,
+    containerWidth: 2560,
+    ratios: { vocab: 0.22, grammar: 0.20, notes: 0.20 },
+    startWidths: { vocab: 563, grammar: 512, notes: 512 },
+    visiblePanes: ['vocab', 'reader', 'grammar', 'notes'],
+  });
+  assert.ok(nextRatios.grammar > 0.20 && nextRatios.notes < 0.20);
+  assert.equal(nextRatios.vocab, 0.22);
+
+  // 极窄 1024px 窗口四栏全开时保底阅读区 >= 320px 且自动收起多余外侧辅栏
+  const narrowResult = computePanePixelWidths({
+    containerWidth: 1024,
+    rowOrder: ['vocab', 'reader', 'grammar', 'notes'],
+    ratios: { vocab: 0.35, grammar: 0.35, notes: 0.35 },
+    leftCollapsed: false,
+    rightCollapsed: false,
+    notesOpen: true,
+    notesDock: 'right',
+  });
+  const totalSideWidth =
+    narrowResult.widths.vocab + narrowResult.widths.grammar + narrowResult.widths.notes;
+  assert.ok(1024 - totalSideWidth >= 320, 'narrow viewport must preserve >=320px reader width');
+  assert.ok(WORKBENCH_PRESETS.length >= 4);
+});
+
+test('markdown split sync line mapping, web marker annotation, and XSS sanitization', () => {
+  const parsed = parseHTML('<!doctype html><html><body></body></html>');
+  /** 将 HTML 片段包装为完整文档，以适配 linkedom 在 Node 测试环境中的 DOMParser。 */
+  class TestDOMParser {
+    /** 解析测试 HTML 字符串并返回文档实例。 */
+    parseFromString(str: string) {
+      return parseHTML(`<!doctype html><html><body>${str}</body></html>`).document;
+    }
+  }
+  const g = globalThis as Record<string, unknown>;
+  const prevWin = g.window;
+  const prevDomParser = g.DOMParser;
+  g.window = parsed.window;
+  g.DOMParser = TestDOMParser;
+
+  try {
+    const md = [
+      '# 标题一',
+      '',
+      '第一段笔记 <script>alert(1)</script> [恶意](javascript:alert(2))',
+      '',
+      '- 列表项 A',
+      '- 列表项 B',
+      '',
+      '> 📍 [React Learn](https://react.dev/learn)',
+    ].join('\n');
+
+    const html = renderSafeMarkdownWithLines(md);
+    assert.ok(html.includes('data-line-start="1"'), 'heading line number missing');
+    assert.ok(html.includes('data-line-start="3"'), 'paragraph line number missing');
+    assert.ok(html.includes('data-line-start="5"'), 'first list item line missing');
+    assert.ok(html.includes('data-line-start="6"'), 'second list item line missing');
+    assert.ok(html.includes('note-page-marker'), 'page marker blockquote class missing');
+    assert.ok(html.includes('data-web-marker-url="https://react.dev/learn"'), 'marker url attr missing');
+    assert.ok(!html.includes('<script'), 'script tag must be stripped');
+    assert.ok(!html.includes('javascript:'), 'javascript: href must be stripped');
+  } finally {
+    g.window = prevWin;
+    g.DOMParser = prevDomParser;
+  }
+});
+
+test('continuous web-site notes page marker upsert and legacy note migration', async () => {
+  assert.equal(extractNoteSiteKey('https://docs.python.org/3/tutorial/controlflow.html'), 'web-site:docs.python.org');
+
+  // 1) 已有内容首次翻页插入路标
+  const firstTurn = upsertWebPageMarker('核心理解：ReAct 交织推理与动作。', {
+    title: 'ReAct Paper',
+    url: 'https://arxiv.org/abs/2210.03629',
+  });
+  assert.equal(firstTurn.action, 'inserted');
+  assert.ok(firstTurn.content.includes('> 📍 [ReAct Paper](https://arxiv.org/abs/2210.03629)'));
+
+  // 2) 未在路标后写新内容即继续翻页：原地替换避免刷屏
+  const secondTurn = upsertWebPageMarker(firstTurn.content, {
+    title: 'Section 3 Methods',
+    url: 'https://arxiv.org/html/2210.03629v3',
+  });
+  assert.equal(secondTurn.action, 'updated');
+  assert.ok(!secondTurn.content.includes('https://arxiv.org/abs/2210.03629'));
+  assert.ok(secondTurn.content.includes('https://arxiv.org/html/2210.03629v3'));
+
+  // 3) 写了新内容后再翻页：追加第二条新路标保留足迹
+  const thirdTurn = upsertWebPageMarker(`${secondTurn.content}这里补充方法实验结论`, {
+    title: 'Experiments',
+    url: 'https://arxiv.org/html/2210.03629v3#S4',
+  });
+  assert.equal(thirdTurn.action, 'inserted');
+  assert.ok(thirdTurn.content.includes('https://arxiv.org/html/2210.03629v3'));
+  assert.ok(thirdTurn.content.includes('https://arxiv.org/html/2210.03629v3#S4'));
+
+  // 4) 光标精准插标
+  const manual = insertWebPageMarkerAtCursor('前段文字后段文字', 4, {
+    title: 'Quick Ref',
+    url: 'https://react.dev/reference',
+  });
+  assert.ok(manual.content.includes('> 📍 [Quick Ref](https://react.dev/reference)'));
+
+  // 5) 验证旧版本子页 `web:<url>` 笔记能自动升级并归属到同域 `web-site:<host>`
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+  await app.request('/api/notes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      title: '老子页笔记',
+      content: '保留旧笔记正文',
+      documentId: 'web:https://react.dev/learn/thinking-in-react',
+      documentTitle: 'Thinking in React',
+      sourceUrl: 'https://react.dev/learn/thinking-in-react',
+    }),
+  });
+
+  const lookup = await app.request(
+    `/api/notes/for-document?documentId=${encodeURIComponent('web-site:react.dev')}&sourceUrl=${encodeURIComponent('https://react.dev/learn/thinking-in-react')}`
+  );
+  assert.equal(lookup.status, 200);
+  const json = (await lookup.json()) as {
+    note: { documentId: string; content: string } | null;
+  };
+  assert.ok(json.note);
+  assert.equal(json.note.documentId, 'web-site:react.dev');
+  assert.equal(json.note.content, '保留旧笔记正文');
+  db.close();
+});
+
+test('decodeAndValidateRegionImage validates PNG/JPEG/WebP signatures and enforces 8MB limit', () => {
+  const tinyPngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+  const fromRaw = decodeAndValidateRegionImage(tinyPngB64);
+  assert.equal(fromRaw.mimeType, 'image/png');
+  assert.equal(fromRaw.ext, 'png');
+  assert.ok(fromRaw.buffer.length > 8);
+
+  const fromDataUrl = decodeAndValidateRegionImage(`data:image/png;base64,${tinyPngB64}`);
+  assert.equal(fromDataUrl.mimeType, 'image/png');
+
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+  assert.equal(decodeAndValidateRegionImage(fakeJpeg).mimeType, 'image/jpeg');
+
+  const fakeWebpHeader = Buffer.alloc(16);
+  fakeWebpHeader.write('RIFF', 0, 'ascii');
+  fakeWebpHeader.write('WEBP', 8, 'ascii');
+  assert.equal(decodeAndValidateRegionImage(fakeWebpHeader.toString('base64')).mimeType, 'image/webp');
+
+  assert.throws(() => decodeAndValidateRegionImage(''), /缺少/);
+  assert.throws(() => decodeAndValidateRegionImage('not@valid!base64'), /格式无效/);
+  assert.throws(
+    () => decodeAndValidateRegionImage(Buffer.from('hello plain text').toString('base64')),
+    /仅支持 PNG、JPEG 或 WebP/
+  );
+
+  const oversizedPng = Buffer.alloc(REGION_OCR_MAX_BYTES + 128);
+  oversizedPng[0] = 0x89;
+  oversizedPng[1] = 0x50;
+  oversizedPng[2] = 0x4e;
+  oversizedPng[3] = 0x47;
+  assert.throws(() => decodeAndValidateRegionImage(oversizedPng.toString('base64')), /8MB/);
+});
+
+test('recognizeRegionImage dispatches offline Vision vs AI table/log modes and extracts clean workbench text', async () => {
+  const tinyPngB64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    llmProvider: 'openai_compat' as const,
+    openaiModel: 'qwen2.5vl:7b',
+    openaiBaseUrl: 'http://127.0.0.1:11434/v1',
+  };
+
+  const fastRes = await recognizeRegionImage(
+    settings,
+    { imageBase64: tinyPngB64, mode: 'fast-text' },
+    {
+      platform: 'darwin',
+      runVisionOcr: async () => 'Table 1: Transformer perplexity dropped to 14.2.',
+    }
+  );
+  assert.equal(fastRes.engine, 'mac-vision');
+  assert.equal(fastRes.text, 'Table 1: Transformer perplexity dropped to 14.2.');
+
+  const winFallbackRes = await recognizeRegionImage(
+    settings,
+    { imageBase64: tinyPngB64, mode: 'fast-text' },
+    {
+      platform: 'win32',
+      runCloudVlm: async () => 'Fallback extracted line',
+    }
+  );
+  assert.equal(winFallbackRes.engine, 'cloud-vlm');
+  assert.equal(winFallbackRes.text, 'Fallback extracted line');
+  assert.ok(winFallbackRes.note?.includes('自动使用视觉模型'));
+
+  const tableMarkdown = [
+    '| Model | BLEU | Latency |',
+    '| --- | --- | --- |',
+    '| Baseline | 28.4 | 42ms |',
+    '| **Ours** | **31.9** | **18ms** |',
+    '',
+    '**表格要点：** 吞吐提升明显。',
+  ].join('\n');
+  const tableRes = await recognizeRegionImage(
+    settings,
+    { imageBase64: tinyPngB64, mode: 'ai-table' },
+    {
+      platform: 'darwin',
+      runCloudVlm: async () => tableMarkdown,
+    }
+  );
+  assert.equal(tableRes.engine, 'cloud-vlm');
+  assert.equal(tableRes.markdown, tableMarkdown);
+  assert.ok(tableRes.text.includes('Baseline · 28.4 · 42ms'));
+  assert.ok(tableRes.text.includes('Ours · 31.9 · 18ms'));
+  assert.ok(!tableRes.text.includes('| --- |'));
+
+  const extractedLog = extractPlainTextForWorkbench(
+    '```log\nERROR ConnectionResetError: peer closed socket\n```\n\n**日志解析：** 远端主动断开连接。'
+  );
+  assert.ok(extractedLog.includes('ERROR ConnectionResetError: peer closed socket'));
+  assert.ok(!extractedLog.includes('```'));
+
+  if (process.platform === 'darwin') {
+    const createWhitePngBase64 = (w: number, h: number): string => {
+      const crcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[i] = c >>> 0;
+      }
+      const makeChunk = (type: string, data: Buffer): Buffer => {
+        const typeBuf = Buffer.from(type, 'ascii');
+        const lenBuf = Buffer.alloc(4);
+        lenBuf.writeUInt32BE(data.length, 0);
+        let crc = 0xffffffff;
+        for (const b of Buffer.concat([typeBuf, data])) {
+          crc = crcTable[(crc ^ b) & 0xff] ^ (crc >>> 8);
+        }
+        const crcBuf = Buffer.alloc(4);
+        crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+        return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+      };
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8;
+      ihdr[9] = 2; // RGB
+      const rawRows = Buffer.alloc((1 + w * 3) * h, 0xff);
+      for (let y = 0; y < h; y++) rawRows[y * (1 + w * 3)] = 0;
+      const idat = zlib.deflateSync(rawRows);
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        makeChunk('IHDR', ihdr),
+        makeChunk('IDAT', idat),
+        makeChunk('IEND', Buffer.alloc(0)),
+      ]).toString('base64');
+    };
+
+    const nativeRes = await recognizeRegionImage(settings, {
+      imageBase64: createWhitePngBase64(32, 32),
+      mode: 'fast-text',
+    });
+    assert.equal(nativeRes.engine, 'mac-vision');
+    assert.equal(typeof nativeRes.text, 'string');
+  }
+});
+
+test('POST /api/ocr/region validates request payloads and error handling', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+
+  const emptyResp = await app.request('/api/ocr/region', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'fast-text', imageBase64: '' }),
+  });
+  assert.equal(emptyResp.status, 400);
+  const emptyJson = (await emptyResp.json()) as { error: string };
+  assert.ok(emptyJson.error.includes('缺少'));
+
+  const badModeResp = await app.request('/api/ocr/region', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'invalid-mode', imageBase64: 'AAAA' }),
+  });
+  assert.equal(badModeResp.status, 400);
+  const badModeJson = (await badModeResp.json()) as { error: string };
+  assert.ok(badModeJson.error.includes('不支持'));
+
+  const badImageResp = await app.request('/api/ocr/region', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'fast-text',
+      imageBase64: Buffer.from('not-an-image').toString('base64'),
+    }),
+  });
+  assert.equal(badImageResp.status, 400);
+  const badImageJson = (await badImageResp.json()) as { error: string };
+  assert.ok(badImageJson.error.includes('PNG'));
 
   db.close();
 });

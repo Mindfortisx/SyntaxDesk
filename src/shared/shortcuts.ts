@@ -1,4 +1,8 @@
 export const DEFAULT_SHORTCUT_TOGGLE_NOTES = 'Mod+J';
+export const DEFAULT_SHORTCUT_TOGGLE_SIDEBARS = 'Mod+\\';
+export const DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR = 'Mod+[';
+export const DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR = 'Mod+]';
+export const DEFAULT_SHORTCUT_REGION_OCR = 'Mod+Shift+X';
 
 /** 解析后的快捷键修饰键与主键结构。 */
 interface ParsedShortcut {

@@ -374,7 +374,7 @@ async function extractPdfTextLayer(buffer: Buffer): Promise<{
 }
 
 /** 确保 macOS 原生 Swift Vision OCR 可执行文件已按最新源码编译就绪。 */
-async function ensureMacOcrBinary(): Promise<string> {
+export async function ensureMacOcrBinary(): Promise<string> {
   if (process.platform !== 'darwin') {
     throw new Error('原生 Vision 离线 OCR 仅支持 macOS；当前系统请在设置中切换为「云端多模态 OCR」。');
   }

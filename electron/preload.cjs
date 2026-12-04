@@ -18,4 +18,6 @@ contextBridge.exposeInMainWorld('syntaxdeskDesktop', {
   openExternal: (url) => ipcRenderer.invoke('syntaxdesk:open-external', url),
   /** 安全关闭内嵌库与服务后重启桌面应用。 */
   relaunchApp: () => ipcRenderer.invoke('syntaxdesk:relaunch-app'),
+  /** 截取内嵌网页或宿主阅读区的指定矩形区域并返回 PNG Base64。 */
+  captureRegion: (payload) => ipcRenderer.invoke('syntaxdesk:capture-region', payload),
 });

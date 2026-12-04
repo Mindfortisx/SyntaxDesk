@@ -2,6 +2,7 @@ import Foundation
 import PDFKit
 import Vision
 import AppKit
+import ImageIO
 
 struct OcrPageResult: Codable {
   let page: Int
@@ -18,6 +19,10 @@ struct RenderOutput: Codable {
   let totalPages: Int
   let processedPages: Int
   let imagePaths: [String]
+}
+
+struct SingleImageOcrOutput: Codable {
+  let text: String
 }
 
 /// 将 PDF 指定页按给定倍率渲染为白底 RGB 位图供 Vision OCR 识别。
@@ -47,8 +52,8 @@ func renderPageToCGImage(_ page: PDFPage, scale: CGFloat = 2.0) -> CGImage? {
   return ctx.makeImage()
 }
 
-/// 调用 macOS 原生 Vision 框架对页面位图执行高精度英文识别并按阅读顺序排序。
-func recognizeText(cgImage: CGImage) throws -> String {
+/// 调用 macOS 原生 Vision 框架对页面或选区位图执行高精度英文/中英识别并按阅读顺序排序。
+func recognizeText(cgImage: CGImage, languages: [String] = ["en-US"]) throws -> String {
   var recognizedLines: [String] = []
   var requestErr: Error?
 
@@ -73,7 +78,7 @@ func recognizeText(cgImage: CGImage) throws -> String {
   }
 
   request.recognitionLevel = .accurate
-  request.recognitionLanguages = ["en-US"]
+  request.recognitionLanguages = languages
   request.usesLanguageCorrection = true
 
   let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
@@ -86,7 +91,7 @@ func recognizeText(cgImage: CGImage) throws -> String {
 
 /// 输出命令行用法提示并以失败状态退出。
 func printUsageAndExit() -> Never {
-  FileHandle.standardError.write(Data("Usage: mac-pdf-ocr <ocr|render> <pdfPath> [outDirOrMaxPages] [maxPages]\n".utf8))
+  FileHandle.standardError.write(Data("Usage: mac-pdf-ocr <ocr|render|ocr-image> <path> [outDirOrMaxPages] [maxPages]\n".utf8))
   exit(1)
 }
 
@@ -96,14 +101,33 @@ if args.count < 3 {
 }
 
 let cmd = args[1]
-let pdfPath = args[2]
+let targetPath = args[2]
+let encoder = JSONEncoder()
+
+if cmd == "ocr-image" {
+  let imgUrl = URL(fileURLWithPath: targetPath)
+  guard let imgSrc = CGImageSourceCreateWithURL(imgUrl as CFURL, nil),
+        let cgImage = CGImageSourceCreateImageAtIndex(imgSrc, 0, nil) else {
+    FileHandle.standardError.write(Data("Failed to load image: \(targetPath)\n".utf8))
+    exit(2)
+  }
+  // Apple Vision 要求宽高均大于 2px，过小选区直接返回空文本避免崩溃
+  let text = (cgImage.width > 3 && cgImage.height > 3)
+    ? try recognizeText(cgImage: cgImage, languages: ["en-US", "zh-Hans"])
+    : ""
+  let output = SingleImageOcrOutput(text: text)
+  let data = try encoder.encode(output)
+  FileHandle.standardOutput.write(data)
+  exit(0)
+}
+
+let pdfPath = targetPath
 guard let pdfDoc = PDFDocument(url: URL(fileURLWithPath: pdfPath)) else {
   FileHandle.standardError.write(Data("Failed to open PDF: \(pdfPath)\n".utf8))
   exit(2)
 }
 
 let totalPages = pdfDoc.pageCount
-let encoder = JSONEncoder()
 
 if cmd == "ocr" {
   let maxPages = args.count >= 4 ? (Int(args[3]) ?? 30) : 30

@@ -5,12 +5,16 @@ import {
   BookmarkPlus,
   BookOpen,
   Check,
+  Columns3,
   Globe,
   Info,
   Loader2,
+  Maximize2,
+  Minimize2,
   NotebookPen,
   Play,
   RotateCw,
+  ScanText,
   Sparkles,
   Square,
   X,
@@ -20,6 +24,8 @@ import type {
   AppSettings,
   DocWebPoint,
   DocumentDetail,
+  RegionOcrMode,
+  RegionOcrResult,
   SentenceGrammar,
   SentenceItem,
   VocabFilterLevel,
@@ -27,16 +33,35 @@ import type {
   WebScrollPoint,
 } from '../../shared/types.js';
 import { detectAntiBotChallengeText } from '../../shared/antiBot.js';
-import { formatShortcutDisplay } from '../../shared/shortcuts.js';
+import {
+  DEFAULT_SHORTCUT_REGION_OCR,
+  DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
+  DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR,
+  DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
+  formatShortcutDisplay,
+  matchesShortcut,
+} from '../../shared/shortcuts.js';
 import { api } from '../api.js';
 import { useQuickTranslation } from '../hooks/useQuickTranslation.js';
 import { useSpeech } from '../hooks/useSpeech.js';
+import { useWorkbenchLayout } from '../hooks/useWorkbenchLayout.js';
 import { applyGlossaryTermToWords, extractGlossaryHintsForText } from '../utils/glossary.js';
-import { formatGrammarNoteSnippet, formatQuoteSnippet } from '../utils/markdown.js';
+import {
+  extractNoteSiteKey,
+  formatGrammarNoteSnippet,
+  formatQuoteSnippet,
+} from '../utils/markdown.js';
 import type { ElectronWebviewElement } from '../vite-env.d.ts';
 import { GrammarPanel } from './GrammarPanel.js';
 import { NoteDrawer, type NoteDrawerHandle } from './NoteDrawer.js';
 import { VocabPanel } from './VocabPanel.js';
+import {
+  type RegionRect,
+  type RegionSnapshot,
+  WebRegionOcrOverlay,
+} from './WebRegionOcrOverlay.js';
+import { WorkbenchLayoutPopover } from './WorkbenchLayoutPopover.js';
+import { WorkbenchStage } from './WorkbenchStage.js';
 
 interface WebBrowserReaderProps {
   initialUrl: string;
@@ -139,6 +164,8 @@ export function WebBrowserReader({
   onOpenNotesLibrary,
 }: WebBrowserReaderProps) {
   const webviewRef = useRef<ElectronWebviewElement | null>(null);
+  const webviewWrapRef = useRef<HTMLDivElement | null>(null);
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.syntaxdeskDesktop?.isElectron);
   const restoredUrlsRef = useRef<Set<string>>(new Set());
   const webScrollMapRef = useRef(webScrollMap);
   webScrollMapRef.current = webScrollMap;
@@ -191,6 +218,7 @@ export function WebBrowserReader({
   const [bookmarkedGrammarKeys, setBookmarkedGrammarKeys] = useState<Set<string>>(new Set());
 
   const [showModeMenu, setShowModeMenu] = useState(false);
+  const [showLayoutMenu, setShowLayoutMenu] = useState(false);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
   const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
   const [scrollRestoreNotice, setScrollRestoreNotice] = useState<string | null>(null);
@@ -200,32 +228,142 @@ export function WebBrowserReader({
     null
   );
 
-  const [leftWidth, setLeftWidth] = useState(310);
-  const [rightWidth, setRightWidth] = useState(375);
-  const [isDraggingSplitter, setIsDraggingSplitter] = useState(false);
   const [isDraggingNoteDrawer, setIsDraggingNoteDrawer] = useState(false);
-  const draggingSide = useRef<'left' | 'right' | null>(null);
   const syncedPlaceholderRef = useRef<string | null>(null);
   const noteDrawerRef = useRef<NoteDrawerHandle | null>(null);
+  const [notesExpanded, setNotesExpanded] = useState(false);
   const [noteDrawerState, setNoteDrawerState] = useState({ visible: false, charCount: 0 });
-  const toggleShortcutRef = useRef(settings.shortcutToggleNotes);
+
+  const [isSelectingRegion, setIsSelectingRegion] = useState(false);
+  const [regionSnapshot, setRegionSnapshot] = useState<RegionSnapshot | null>(null);
+  const [regionMode, setRegionMode] = useState<RegionOcrMode>('fast-text');
+  const [regionResultCache, setRegionResultCache] = useState<
+    Partial<Record<RegionOcrMode, RegionOcrResult>>
+  >({});
+  const regionResultCacheRef = useRef(regionResultCache);
+  regionResultCacheRef.current = regionResultCache;
+  const [regionLoading, setRegionLoading] = useState(false);
+  const [regionError, setRegionError] = useState<string | null>(null);
+  const regionRequestSeqRef = useRef(0);
+
+  const workbench = useWorkbenchLayout({
+    settings,
+    notesOpen: notesExpanded,
+    onBeforeDockChange: () => noteDrawerRef.current?.flushSave(),
+    onEnsureNotesExpanded: () => setNotesExpanded(true),
+  });
+  const workbenchActionsRef = useRef({
+    toggleBothSidebars: workbench.toggleBothSidebars,
+    toggleLeftSidebar: workbench.toggleLeftSidebar,
+    toggleRightSidebar: workbench.toggleRightSidebar,
+    revealNotesSideIfCollapsed: () => {
+      if (
+        notesExpanded &&
+        ((workbench.layout.notesDock === 'left' && workbench.layout.leftCollapsed) ||
+          (workbench.layout.notesDock === 'right' && workbench.layout.rightCollapsed))
+      ) {
+        workbench.revealNotesSide();
+        return true;
+      }
+      return false;
+    },
+    toggleRegionSelect: () => {
+      if (!isDesktop || !webviewInitialSrc) return;
+      setIsSelectingRegion((v) => !v);
+    },
+  });
+  workbenchActionsRef.current = {
+    toggleBothSidebars: workbench.toggleBothSidebars,
+    toggleLeftSidebar: workbench.toggleLeftSidebar,
+    toggleRightSidebar: workbench.toggleRightSidebar,
+    revealNotesSideIfCollapsed: () => {
+      if (
+        notesExpanded &&
+        ((workbench.layout.notesDock === 'left' && workbench.layout.leftCollapsed) ||
+          (workbench.layout.notesDock === 'right' && workbench.layout.rightCollapsed))
+      ) {
+        workbench.revealNotesSide();
+        return true;
+      }
+      return false;
+    },
+    toggleRegionSelect: () => {
+      if (!isDesktop || !webviewInitialSrc) return;
+      setIsSelectingRegion((v) => !v);
+    },
+  };
+
+  const resolvedSidebarsShortcut =
+    settings.shortcutToggleSidebars === undefined
+      ? DEFAULT_SHORTCUT_TOGGLE_SIDEBARS
+      : settings.shortcutToggleSidebars;
+  const resolvedLeftSidebarShortcut =
+    settings.shortcutToggleLeftSidebar === undefined
+      ? DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR
+      : settings.shortcutToggleLeftSidebar;
+  const resolvedRightSidebarShortcut =
+    settings.shortcutToggleRightSidebar === undefined
+      ? DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR
+      : settings.shortcutToggleRightSidebar;
+
+  const shortcutsRef = useRef({
+    toggleNotes: settings.shortcutToggleNotes,
+    toggleSidebars: resolvedSidebarsShortcut,
+    toggleLeftSidebar: resolvedLeftSidebarShortcut,
+    toggleRightSidebar: resolvedRightSidebarShortcut,
+    regionOcr: DEFAULT_SHORTCUT_REGION_OCR,
+  });
   const noteShortcutLabel = formatShortcutDisplay(settings.shortcutToggleNotes);
+  const sidebarsShortcutLabel = formatShortcutDisplay(resolvedSidebarsShortcut);
+  const regionOcrShortcutLabel = formatShortcutDisplay(DEFAULT_SHORTCUT_REGION_OCR);
 
   /** 将宿主配置的快捷键同步下发给内嵌 webview 预加载脚本。 */
   const syncShortcutsToWebview = useCallback(() => {
     try {
-      webviewRef.current?.send('rc:set-shortcuts', {
-        toggleNotes: toggleShortcutRef.current,
-      });
+      webviewRef.current?.send('rc:set-shortcuts', shortcutsRef.current);
     } catch {
-      // webview may not be ready yet
+      // webview 尚未就绪时静默忽略
     }
   }, []);
 
   useEffect(() => {
-    toggleShortcutRef.current = settings.shortcutToggleNotes;
+    shortcutsRef.current = {
+      toggleNotes: settings.shortcutToggleNotes,
+      toggleSidebars: resolvedSidebarsShortcut,
+      toggleLeftSidebar: resolvedLeftSidebarShortcut,
+      toggleRightSidebar: resolvedRightSidebarShortcut,
+      regionOcr: DEFAULT_SHORTCUT_REGION_OCR,
+    };
     syncShortcutsToWebview();
-  }, [settings.shortcutToggleNotes, syncShortcutsToWebview]);
+  }, [
+    resolvedLeftSidebarShortcut,
+    resolvedRightSidebarShortcut,
+    resolvedSidebarsShortcut,
+    settings.shortcutToggleNotes,
+    syncShortcutsToWebview,
+  ]);
+
+  // 宿主聚焦时监听原网页框选识图快捷键（如 Cmd+Shift+X）
+  useEffect(() => {
+    /** 在宿主页面内响应伴读框选识图快捷键，跳过可编辑输入框以免打断正常打字。 */
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (matchesShortcut(e, DEFAULT_SHORTCUT_REGION_OCR)) {
+        if (!isDesktop || !webviewInitialSrc) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setIsSelectingRegion((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isDesktop, webviewInitialSrc]);
 
   const speech = useSpeech({ settings });
   const quickTranslation = useQuickTranslation(webSelection?.text || null);
@@ -495,6 +633,7 @@ export function WebBrowserReader({
         }
       }
       setWebSelection(null);
+      setIsSelectingRegion(false);
       setHighlightedWord(null);
       setPageGrammarMap(new Map());
       setSelectionGrammar([]);
@@ -612,7 +751,17 @@ export function WebBrowserReader({
         setSelectionGrammar([]);
         setGrammarError(null);
       } else if (e.channel === 'rc:toggle-notes') {
-        noteDrawerRef.current?.toggle();
+        if (!workbenchActionsRef.current.revealNotesSideIfCollapsed()) {
+          noteDrawerRef.current?.toggle();
+        }
+      } else if (e.channel === 'rc:toggle-sidebars') {
+        workbenchActionsRef.current.toggleBothSidebars();
+      } else if (e.channel === 'rc:toggle-left-sidebar') {
+        workbenchActionsRef.current.toggleLeftSidebar();
+      } else if (e.channel === 'rc:toggle-right-sidebar') {
+        workbenchActionsRef.current.toggleRightSidebar();
+      } else if (e.channel === 'rc:start-region-ocr') {
+        workbenchActionsRef.current.toggleRegionSelect();
       } else if (e.channel === 'rc:scroll-pos') {
         const payload = (e.args?.[0] ?? null) as {
           url?: string;
@@ -695,30 +844,6 @@ export function WebBrowserReader({
       wv.removeEventListener('ipc-message', onIpcMessage);
     };
   }, [hasActiveUrl, linkedDoc, onDocumentSaved]);
-
-  // 监听左右分栏分隔条拖拽事件
-  useEffect(() => {
-    /** 拖拽移动时实时更新左栏或右栏面板宽度。 */
-    const onMove = (e: MouseEvent) => {
-      if (!draggingSide.current) return;
-      if (draggingSide.current === 'left') {
-        setLeftWidth(Math.max(240, Math.min(500, e.clientX)));
-      } else {
-        setRightWidth(Math.max(270, Math.min(520, window.innerWidth - e.clientX)));
-      }
-    };
-    /** 鼠标抬起时结束左右分栏宽度拖拽并隐藏透明防吞遮罩。 */
-    const onUp = () => {
-      draggingSide.current = null;
-      setIsDraggingSplitter(false);
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-  }, [hasActiveUrl]);
 
   /** 打开指定英文网页地址（兼容从空欢迎页首次加载与已在浏览页内跳转，避免重复导航中止）。 */
   const navigateToUrl = (rawUrl: string) => {
@@ -1030,9 +1155,9 @@ export function WebBrowserReader({
     ? `划选「${webSelection.text.length > 22 ? `${webSelection.text.slice(0, 22)}...` : webSelection.text}」`
     : null;
 
-  const noteDocumentId =
-    linkedDoc && linkedDoc.sourceRef === currentUrl ? linkedDoc.id : `web:${currentUrl}`;
-  const noteDocumentTitle = pageTitle || currentUrl;
+  // 网页伴读翻页保持同一整站/同域连续笔记归属，不再随子页 URL 换页重开空白笔记
+  const noteDocumentId = linkedDoc ? linkedDoc.id : extractNoteSiteKey(currentUrl);
+  const noteDocumentTitle = linkedDoc?.title || pageTitle || currentUrl;
 
   /** 将原网页选区英文与免 AI 即时译文摘录到底部本文笔记。 */
   const handleQuoteQuickTranslation = (sourceText: string, translatedText: string) => {
@@ -1057,6 +1182,121 @@ export function WebBrowserReader({
       '已转存 AI 语法解析到笔记'
     );
   };
+
+  /** 对当前框选截图执行指定模式的文字/表格/日志/图解识别，默认缓存同图多模式结果。 */
+  const runRegionRecognition = useCallback(
+    async (snap: RegionSnapshot, mode: RegionOcrMode, force = false) => {
+      setRegionMode(mode);
+      setRegionError(null);
+      if (!force && regionResultCacheRef.current[mode]) {
+        return;
+      }
+
+      const seq = ++regionRequestSeqRef.current;
+      setRegionLoading(true);
+      try {
+        const res = await api.recognizeRegion({
+          imageBase64: snap.imageBase64,
+          mode,
+        });
+        if (regionRequestSeqRef.current !== seq) return;
+        setRegionResultCache((prev) => ({ ...prev, [mode]: res }));
+      } catch (err) {
+        if (regionRequestSeqRef.current !== seq) return;
+        setRegionError(err instanceof Error ? err.message : '区域识图失败');
+      } finally {
+        if (regionRequestSeqRef.current === seq) {
+          setRegionLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  /** 完成选区拖拽后移除遮罩、截取高清选区图并默认触发离线极速提字。 */
+  const handleCompleteRegionSelect = useCallback(
+    async (rect: RegionRect) => {
+      setIsSelectingRegion(false);
+      // 等待遮罩卸载并重绘两帧，避免兜底整窗截图误拍到高亮遮罩层
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+
+      let webviewContentsId: number | undefined;
+      try {
+        const id = webviewRef.current?.getWebContentsId?.();
+        if (typeof id === 'number' && Number.isInteger(id)) {
+          webviewContentsId = id;
+        }
+      } catch {
+        webviewContentsId = undefined;
+      }
+
+      const wrapBounds = webviewWrapRef.current?.getBoundingClientRect();
+      const hostRect = wrapBounds
+        ? {
+            x: Math.max(0, Math.round(wrapBounds.left + rect.x)),
+            y: Math.max(0, Math.round(wrapBounds.top + rect.y)),
+            width: Math.max(8, Math.round(rect.width)),
+            height: Math.max(8, Math.round(rect.height)),
+          }
+        : undefined;
+
+      try {
+        const captured = await window.syntaxdeskDesktop?.captureRegion?.({
+          webviewContentsId,
+          rect,
+          hostRect,
+        });
+        if (!captured || !captured.imageBase64) {
+          setSnapshotNotice('未能截取选区画面，请确认桌面端页面已加载后重试');
+          return;
+        }
+        setRegionSnapshot(captured);
+        setRegionResultCache({});
+        setRegionError(null);
+        await runRegionRecognition(captured, 'fast-text', true);
+      } catch (err) {
+        setSnapshotNotice(err instanceof Error ? err.message : '选区截图失败');
+      }
+    },
+    [runRegionRecognition]
+  );
+
+  /** 将区域识图结果送入左右伴读栏（触发提词、即时翻译、语法精析与朗读）。 */
+  const handleSendRegionToWorkbench = useCallback(
+    (text: string) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      setWebSelection({
+        text: cleaned,
+        contextText: cleaned,
+        url: currentUrl,
+        title: pageTitle || currentUrl,
+      });
+      setSelectionGrammar([]);
+      setGrammarError(null);
+    },
+    [currentUrl, pageTitle]
+  );
+
+  /** 将区域识图提取的正文、Markdown 表格或日志代码块写入当前伴读笔记。 */
+  const handleInsertRegionToNote = useCallback(
+    (markdown: string, modeLabel: string) => {
+      const cleaned = markdown.trim();
+      if (!cleaned) return;
+      const sourceLink =
+        currentUrl && /^https?:\/\//i.test(currentUrl)
+          ? `**[区域识图 · ${modeLabel}]**（来源：[${pageTitle || currentUrl}](${currentUrl})）`
+          : `**[区域识图 · ${modeLabel}]**`;
+      noteDrawerRef.current?.appendSnippet(
+        `${sourceLink}\n\n${cleaned}`,
+        `已将${modeLabel}结果插入笔记`
+      );
+      workbenchActionsRef.current.revealNotesSideIfCollapsed();
+    },
+    [currentUrl, pageTitle]
+  );
 
   const targetDescription = webSelection
     ? `选中内容：划选文本（${selectionSentences.length} 句），点击下方「AI 语法精析」解析所选`
@@ -1206,11 +1446,90 @@ export function WebBrowserReader({
 
           <button
             type="button"
-            onClick={() => noteDrawerRef.current?.toggle()}
+            disabled={!isDesktop || !webviewInitialSrc}
+            onClick={() => setIsSelectingRegion((v) => !v)}
+            title={
+              !isDesktop
+                ? '框选区域识图仅支持 SyntaxDesk 桌面版'
+                : !webviewInitialSrc
+                  ? '请先在伴读工作台打开网页或论文页面'
+                  : `框选网页图片/表格/日志识图 (${regionOcrShortcutLabel})`
+            }
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition disabled:opacity-45 ${
+              isSelectingRegion
+                ? 'border-amber-400 bg-amber-100 text-amber-950 shadow-sm'
+                : regionSnapshot
+                  ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                  : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            <ScanText className="h-3.5 w-3.5 text-amber-700" />
+            <span className="hidden sm:inline">识图</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={workbench.toggleBothSidebars}
+            title={
+              sidebarsShortcutLabel
+                ? `一键隐藏 / 显示双侧栏 (${sidebarsShortcutLabel})`
+                : '一键隐藏 / 显示双侧栏'
+            }
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
+              workbench.bothSidebarsCollapsed
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {workbench.bothSidebarsCollapsed ? (
+              <Minimize2 className="h-3.5 w-3.5 text-amber-700" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5 text-stone-600" />
+            )}
+            <span className="hidden sm:inline">
+              {workbench.bothSidebarsCollapsed ? '恢复侧栏' : '专注'}
+            </span>
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              data-layout-trigger="true"
+              onClick={() => setShowLayoutMenu((v) => !v)}
+              title="自定义词汇/阅读/语法/笔记四栏排放位置"
+              className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
+                showLayoutMenu
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              <Columns3 className="h-3.5 w-3.5 text-amber-700" />
+              <span className="hidden sm:inline">布局</span>
+            </button>
+
+            <WorkbenchLayoutPopover
+              open={showLayoutMenu}
+              onClose={() => setShowLayoutMenu(false)}
+              layout={workbench.layout}
+              onApplyPreset={workbench.applyPreset}
+              onStepPane={workbench.stepPane}
+              onMovePane={workbench.movePane}
+              onChangeNotesDock={workbench.changeNotesDock}
+              onResetLayout={workbench.resetLayout}
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!workbenchActionsRef.current.revealNotesSideIfCollapsed()) {
+                noteDrawerRef.current?.toggle();
+              }
+            }}
             title={
               noteShortcutLabel
-                ? `显示/隐藏底部笔记栏 (${noteShortcutLabel})`
-                : '显示/隐藏底部笔记栏'
+                ? `显示/隐藏笔记栏 (${noteShortcutLabel})`
+                : '显示/隐藏笔记栏'
             }
             className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
               noteDrawerState.visible
@@ -1266,9 +1585,26 @@ export function WebBrowserReader({
         </div>
       </div>
 
-      {/* Three-Pane Body */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <div style={{ width: leftWidth }} className="h-full shrink-0 overflow-hidden">
+      {/* 弹性工作台主体：使用统一 CSS order 零重载保持 webview 原页状态 */}
+      <WorkbenchStage
+        containerRef={workbench.containerRef}
+        layout={workbench.layout}
+        sideGroups={workbench.sideGroups}
+        widths={workbench.widths}
+        visiblePanes={workbench.visiblePanes}
+        autoCollapsedPanes={workbench.autoCollapsedPanes}
+        hasLeftSidePanes={workbench.hasLeftSidePanes}
+        hasRightSidePanes={workbench.hasRightSidePanes}
+        isResizing={workbench.isResizing}
+        draggingPaneId={workbench.draggingPaneId}
+        dragOverPaneId={workbench.dragOverPaneId}
+        onStartSplitterDrag={workbench.startSplitterDrag}
+        onToggleLeftSidebar={workbench.toggleLeftSidebar}
+        onToggleRightSidebar={workbench.toggleRightSidebar}
+        onSetDraggingPaneId={workbench.setDraggingPaneId}
+        onSetDragOverPaneId={workbench.setDragOverPaneId}
+        onMovePane={workbench.movePane}
+        renderVocab={(dragHandleProps) => (
           <VocabPanel
             words={words}
             loading={vocabLoading}
@@ -1290,93 +1626,112 @@ export function WebBrowserReader({
             onLookupWordAI={handleLookupWordAI}
             onSaveGlossaryTerm={handleSaveGlossaryTerm}
             lookingUpWordKey={lookingUpWordKey}
+            dragHandleProps={dragHandleProps}
           />
-        </div>
-
-        <div
-          onMouseDown={() => {
-            draggingSide.current = 'left';
-            setIsDraggingSplitter(true);
-          }}
-          className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
-        />
-
-        {/* Center: Real Live Browser Webview or Empty Welcome State */}
-        <div className="relative min-w-0 flex-1 bg-white">
-          {webviewInitialSrc ? (
-            <webview
-              ref={(el) => {
-                webviewRef.current = el as ElectronWebviewElement | null;
-              }}
-              src={webviewInitialSrc}
-              partition="persist:syntaxdesk-web"
-              allowpopups
-              className="h-full w-full"
-            />
-          ) : (
-            <div className="flex h-full flex-col items-center justify-center bg-[#faf7f2] px-6 text-center">
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-800">
-                <Globe className="h-7 w-7" />
-              </div>
-              <h2 className="text-lg font-bold text-stone-900">原网页伴读工作台</h2>
-              <p className="mt-2 max-w-md text-xs leading-relaxed text-stone-500">
-                在上方地址栏（或下方输入框）输入任意英文技术文档、论文主页网址即可实时伴读，保留原网页代码、目录与公式，并与左右两栏词典/AI 句法解析联动。
-              </p>
-              <form
-                onSubmit={handleNavigateSubmit}
-                className="mt-5 flex w-full max-w-lg items-center gap-2"
-              >
-                <input
-                  type="text"
-                  value={addressInput}
-                  onChange={(e) => setAddressInput(e.target.value)}
-                  placeholder="例如 https://react-lm.github.io/"
-                  className="flex-1 rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs text-stone-800 outline-none focus:border-amber-600"
-                />
-                <button
-                  type="submit"
-                  className="rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-medium text-white hover:bg-stone-800"
+        )}
+        renderReader={() => (
+          <div ref={webviewWrapRef} className="relative h-full w-full min-w-0 bg-white">
+            {webviewInitialSrc ? (
+              <webview
+                ref={(el) => {
+                  webviewRef.current = el as ElectronWebviewElement | null;
+                }}
+                src={webviewInitialSrc}
+                partition="persist:syntaxdesk-web"
+                allowpopups
+                className="h-full w-full"
+              />
+            ) : (
+              <div className="flex h-full flex-col items-center justify-center bg-[#faf7f2] px-6 text-center">
+                <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-800">
+                  <Globe className="h-7 w-7" />
+                </div>
+                <h2 className="text-lg font-bold text-stone-900">原网页伴读工作台</h2>
+                <p className="mt-2 max-w-md text-xs leading-relaxed text-stone-500">
+                  在上方地址栏（或下方输入框）输入任意英文技术文档、论文主页网址即可实时伴读，保留原网页代码、目录与公式，并与左右两栏词典/AI 句法解析联动。
+                </p>
+                <form
+                  onSubmit={handleNavigateSubmit}
+                  className="mt-5 flex w-full max-w-lg items-center gap-2"
                 >
-                  打开网页
-                </button>
-              </form>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px] text-stone-500">
-                <span>快捷试读：</span>
-                {[
-                  { label: 'ReAct 论文主页', url: 'https://react-lm.github.io/' },
-                  { label: 'MDN JS 指南', url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide' },
-                  { label: 'Python 官方教程', url: 'https://docs.python.org/3/tutorial/' },
-                ].map((sample) => (
+                  <input
+                    type="text"
+                    value={addressInput}
+                    onChange={(e) => setAddressInput(e.target.value)}
+                    placeholder="例如 https://react-lm.github.io/"
+                    className="flex-1 rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-xs text-stone-800 outline-none focus:border-amber-600"
+                  />
                   <button
-                    key={sample.url}
-                    type="button"
-                    onClick={() => navigateToUrl(sample.url)}
-                    className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-stone-700 hover:border-amber-400 hover:bg-amber-50"
+                    type="submit"
+                    className="rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-medium text-white hover:bg-stone-800"
                   >
-                    {sample.label}
+                    打开网页
                   </button>
-                ))}
+                </form>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px] text-stone-500">
+                  <span>快捷试读：</span>
+                  {[
+                    { label: 'ReAct 论文主页', url: 'https://react-lm.github.io/' },
+                    {
+                      label: 'MDN JS 指南',
+                      url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide',
+                    },
+                    { label: 'Python 官方教程', url: 'https://docs.python.org/3/tutorial/' },
+                  ].map((sample) => (
+                    <button
+                      key={sample.url}
+                      type="button"
+                      onClick={() => navigateToUrl(sample.url)}
+                      className="rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-stone-700 hover:border-amber-400 hover:bg-amber-50"
+                    >
+                      {sample.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
-          {(isDraggingSplitter || isDraggingNoteDrawer) && (
-            <div
-              className={`absolute inset-0 z-40 bg-transparent ${
-                isDraggingNoteDrawer ? 'cursor-row-resize' : 'cursor-col-resize'
-              }`}
+            )}
+            {(workbench.isResizing ||
+              isDraggingNoteDrawer ||
+              Boolean(workbench.draggingPaneId)) && (
+              <div
+                className={`absolute inset-0 z-40 bg-transparent ${
+                  isDraggingNoteDrawer ? 'cursor-row-resize' : 'cursor-col-resize'
+                }`}
+              />
+            )}
+            <WebRegionOcrOverlay
+              selecting={isSelectingRegion}
+              snapshot={regionSnapshot}
+              activeMode={regionMode}
+              result={regionResultCache[regionMode] ?? null}
+              loading={regionLoading}
+              error={regionError}
+              shortcutLabel={regionOcrShortcutLabel}
+              onCancelSelect={() => setIsSelectingRegion(false)}
+              onCompleteSelect={(rect) => void handleCompleteRegionSelect(rect)}
+              onStartReselect={() => setIsSelectingRegion(true)}
+              onCloseResult={() => {
+                regionRequestSeqRef.current += 1;
+                setRegionSnapshot(null);
+                setRegionResultCache({});
+                setRegionLoading(false);
+                setRegionError(null);
+              }}
+              onChangeMode={(nextMode) => {
+                if (!regionSnapshot) return;
+                void runRegionRecognition(regionSnapshot, nextMode, false);
+              }}
+              onRefreshMode={() => {
+                if (!regionSnapshot) return;
+                void runRegionRecognition(regionSnapshot, regionMode, true);
+              }}
+              onSendToWorkbench={handleSendRegionToWorkbench}
+              onInsertToNote={handleInsertRegionToNote}
+              onOpenSettings={onOpenSettings}
             />
-          )}
-        </div>
-
-        <div
-          onMouseDown={() => {
-            draggingSide.current = 'right';
-            setIsDraggingSplitter(true);
-          }}
-          className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
-        />
-
-        <div style={{ width: rightWidth }} className="h-full shrink-0 overflow-hidden">
+          </div>
+        )}
+        renderGrammar={(dragHandleProps) => (
           <GrammarPanel
             grammarItems={displayedGrammar}
             loading={grammarLoading}
@@ -1409,6 +1764,7 @@ export function WebBrowserReader({
             glossaryHints={glossaryHints}
             onQuoteQuickTranslation={handleQuoteQuickTranslation}
             onSaveGrammarToNote={handleSaveGrammarToNote}
+            dragHandleProps={dragHandleProps}
             onClickGrammarSentence={(sid) => {
               const target =
                 selectionSentences.find((s) => s.id === sid) ??
@@ -1418,19 +1774,56 @@ export function WebBrowserReader({
               }
             }}
           />
-        </div>
-      </div>
-
-      <NoteDrawer
-        ref={noteDrawerRef}
-        documentId={noteDocumentId}
-        documentTitle={noteDocumentTitle}
-        sourceUrl={currentUrl}
-        toggleShortcut={settings.shortcutToggleNotes}
-        onDragHeightChange={setIsDraggingNoteDrawer}
-        onOpenNotesLibrary={onOpenNotesLibrary}
-        onDrawerStateChange={setNoteDrawerState}
+        )}
+        renderNotes={(dragHandleProps) => (
+          <NoteDrawer
+            ref={noteDrawerRef}
+            documentId={noteDocumentId}
+            documentTitle={noteDocumentTitle}
+            sourceUrl={currentUrl}
+            toggleShortcut={settings.shortcutToggleNotes}
+            dock={workbench.layout.notesDock}
+            expanded={notesExpanded}
+            onExpandedChange={(open) => {
+              setNotesExpanded(open);
+              if (open) workbench.revealNotesSide();
+            }}
+            onChangeDock={workbench.changeNotesDock}
+            panelHeaderDragProps={dragHandleProps}
+            currentWebPage={
+              currentUrl ? { url: currentUrl, title: pageTitle || currentUrl } : null
+            }
+            onNavigateWebUrl={navigateToUrl}
+            onDragHeightChange={setIsDraggingNoteDrawer}
+            onOpenNotesLibrary={onOpenNotesLibrary}
+            onDrawerStateChange={setNoteDrawerState}
+          />
+        )}
       />
+
+      {workbench.layout.notesDock === 'bottom' && (
+        <NoteDrawer
+          ref={noteDrawerRef}
+          documentId={noteDocumentId}
+          documentTitle={noteDocumentTitle}
+          sourceUrl={currentUrl}
+          toggleShortcut={settings.shortcutToggleNotes}
+          dock="bottom"
+          expanded={notesExpanded}
+          onExpandedChange={(open) => {
+            setNotesExpanded(open);
+            if (open) workbench.revealNotesSide();
+          }}
+          onChangeDock={workbench.changeNotesDock}
+          currentWebPage={
+            currentUrl ? { url: currentUrl, title: pageTitle || currentUrl } : null
+          }
+          onNavigateWebUrl={navigateToUrl}
+          onDragHeightChange={setIsDraggingNoteDrawer}
+          onOpenNotesLibrary={onOpenNotesLibrary}
+          onDrawerStateChange={setNoteDrawerState}
+        />
+      )}
     </div>
   );
 }

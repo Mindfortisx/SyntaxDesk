@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { NotebookPen, Sparkles, Volume2 } from 'lucide-react';
 import type { DocumentBlock, SentenceItem } from '../../shared/types.js';
+import type { ArticleWidthMode } from '../../shared/workbenchLayout.js';
 
 export interface TextSelectionPayload {
   text: string;
@@ -30,6 +31,7 @@ interface ArticlePaneProps {
     immediate?: boolean
   ) => void;
   onVisibleBlockIdsChange?: (blockIds: string[]) => void;
+  widthMode?: ArticleWidthMode;
 }
 
 /** 在句中高亮用户选中的左栏词汇。 */
@@ -68,6 +70,7 @@ export function ArticlePane({
   onQuoteSelection,
   onProgressChange,
   onVisibleBlockIdsChange,
+  widthMode = 'wide',
 }: ArticlePaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [floatingBar, setFloatingBar] = useState<{
@@ -348,12 +351,21 @@ export function ArticlePane({
       );
     });
 
+  const widthClass =
+    widthMode === 'comfort'
+      ? 'max-w-2xl'
+      : widthMode === 'full'
+        ? 'max-w-none'
+        : 'max-w-5xl';
+
   return (
     <main
       ref={containerRef}
       onMouseUp={handleMouseUp}
       onScroll={handleScroll}
-      className="thin-scroll relative h-full overflow-y-auto bg-[#faf7f2] px-8 py-8"
+      className={`thin-scroll relative h-full overflow-y-auto bg-[#faf7f2] py-8 ${
+        widthMode === 'full' ? 'px-6 lg:px-12' : 'px-6 md:px-10'
+      }`}
     >
       {floatingBar && (
         <div
@@ -397,7 +409,7 @@ export function ArticlePane({
         </div>
       )}
 
-      <article className="font-reading mx-auto max-w-2xl space-y-5 pb-24 text-[#23201c]">
+      <article className={`font-reading mx-auto ${widthClass} space-y-5 pb-24 text-[#23201c]`}>
         <div className="mb-4 rounded-xl border border-stone-200/80 bg-white/75 px-3.5 py-2 font-sans text-xs text-stone-500">
           提示：点击任意英文句子可联动右侧语法详解；用鼠标划选任意词或段落，左右两栏将实时同步为选中内容分析。
         </div>

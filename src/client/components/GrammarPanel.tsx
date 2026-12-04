@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type HTMLAttributes } from 'react';
 import {
   BookmarkPlus,
   Check,
   ChevronDown,
   ChevronUp,
+  GripVertical,
   Languages,
   Loader2,
   NotebookPen,
@@ -57,6 +58,7 @@ interface GrammarPanelProps {
   glossaryHints?: Array<{ term: string; fullName?: string; meaning: string }>;
   onQuoteQuickTranslation?: (sourceText: string, translatedText: string) => void;
   onSaveGrammarToNote?: (grammar: SentenceGrammar) => void;
+  dragHandleProps?: HTMLAttributes<HTMLElement>;
 }
 
 const RATES = [0.75, 0.9, 1.0, 1.25, 1.5];
@@ -93,6 +95,7 @@ export function GrammarPanel({
   glossaryHints,
   onQuoteQuickTranslation,
   onSaveGrammarToNote,
+  dragHandleProps,
 }: GrammarPanelProps) {
   const [savedQuickQuote, setSavedQuickQuote] = useState(false);
   const [savedGrammarIds, setSavedGrammarIds] = useState<Set<string>>(new Set());
@@ -128,20 +131,29 @@ export function GrammarPanel({
   };
 
   return (
-    <aside className="flex h-full flex-col border-l border-stone-200 bg-white/85">
+    <aside className="flex h-full flex-col bg-white/85">
       {/* Speech Reader Card */}
       <div className="border-b border-stone-200/80 bg-stone-50/70 p-3.5">
-        <div className="mb-2 flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-stone-800">
-            <Volume2 className="h-4 w-4 text-amber-700" />
-            <span>语音同步朗读</span>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-stone-800">
+            {dragHandleProps && (
+              <span
+                {...dragHandleProps}
+                title="拖拽调整语法栏在主行中的位置"
+                className="cursor-grab rounded p-0.5 text-stone-400 hover:bg-stone-200/70 hover:text-stone-700 active:cursor-grabbing"
+              >
+                <GripVertical className="h-3.5 w-3.5" />
+              </span>
+            )}
+            <Volume2 className="h-4 w-4 shrink-0 text-amber-700" />
+            <span className="truncate">语音同步朗读</span>
             {engineLabel && (
-              <span className="rounded bg-amber-100/80 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+              <span className="shrink-0 rounded bg-amber-100/80 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
                 {engineLabel}
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
             {RATES.map((r) => (
               <button
                 key={r}

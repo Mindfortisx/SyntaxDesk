@@ -18,11 +18,16 @@ import {
 } from 'lucide-react';
 import type { NoteItem } from '../../shared/types.js';
 import { api } from '../api.js';
-import { extractMarkdownExcerpt, renderSafeMarkdown } from '../utils/markdown.js';
+import { useMarkdownSplitSync } from '../hooks/useMarkdownSplitSync.js';
+import {
+  extractMarkdownExcerpt,
+  renderSafeMarkdownWithLines,
+} from '../utils/markdown.js';
 
 interface NotesLibraryViewProps {
   initialNoteId?: string | null;
   onJumpToSource: (note: NoteItem) => void;
+  onOpenWebUrl?: (url: string) => void;
 }
 
 type ScopeFilter = 'all' | 'doc' | 'standalone';
@@ -42,8 +47,12 @@ function formatDateLabel(iso: string): string {
   return iso.slice(0, 16).replace('T', ' ');
 }
 
-/** 全局学习笔记库视图：支持检索筛选、新建自由笔记、标签管理、双栏预览与导出。 */
-export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibraryViewProps) {
+/** 全局学习笔记库视图：支持检索筛选、新建自由笔记、标签管理、双栏同步跟随与导出。 */
+export function NotesLibraryView({
+  initialNoteId,
+  onJumpToSource,
+  onOpenWebUrl,
+}: NotesLibraryViewProps) {
   const [notes, setNotes] = useState<NoteItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [scope, setScope] = useState<ScopeFilter>('all');
@@ -57,12 +66,15 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
   const [tagInput, setTagInput] = useState('');
 
   const [viewMode, setViewMode] = useState<ViewMode>('split');
+  const [isCompactSplit, setIsCompactSplit] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitWrapperRef = useRef<HTMLDivElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const draftRef = useRef<DraftSnapshot | null>(null);
@@ -72,6 +84,25 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // 监测编辑主体容器宽度，窄窗口时自动切上下分栏避免左右强平分挤压
+  useEffect(() => {
+    const el = splitWrapperRef.current;
+    if (!el) return;
+    /** 根据实际可用宽度切换左右分栏或上下分栏布局。 */
+    const updateSplitOrientation = () => {
+      setIsCompactSplit(el.clientWidth > 0 && el.clientWidth < 640);
+    };
+    updateSplitOrientation();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(updateSplitOrientation);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', updateSplitOrientation);
+    return () => window.removeEventListener('resize', updateSplitOrientation);
   }, []);
 
   // Debounce search query
@@ -346,7 +377,18 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
     });
   };
 
-  const renderedHtml = useMemo(() => renderSafeMarkdown(draftContent), [draftContent]);
+  const renderedHtml = useMemo(() => renderSafeMarkdownWithLines(draftContent), [draftContent]);
+
+  const { syncFromEditorCursor, handlePreviewClick } = useMarkdownSplitSync({
+    textareaRef: editorRef,
+    previewRef: previewContainerRef,
+    content: draftContent,
+    enabled: Boolean(selectedNote) && viewMode === 'split',
+    onNavigateWebUrl: async (url) => {
+      await flushPendingSave();
+      onOpenWebUrl?.(url);
+    },
+  });
 
   return (
     <div className="flex h-[calc(100vh-52px)] overflow-hidden bg-[#faf7f2]">
@@ -684,25 +726,45 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
             </div>
 
             {/* Editor & Markdown Preview Split */}
-            <div className="flex min-h-0 flex-1 overflow-hidden">
+            <div
+              ref={splitWrapperRef}
+              className={`flex min-h-0 flex-1 overflow-hidden ${
+                isCompactSplit ? 'flex-col' : 'flex-row'
+              }`}
+            >
               {viewMode !== 'preview' && (
                 <div
                   className={`flex min-h-0 flex-1 flex-col ${
-                    viewMode === 'split' ? 'border-r border-stone-200' : ''
+                    viewMode === 'split'
+                      ? isCompactSplit
+                        ? 'border-b border-stone-200'
+                        : 'border-r border-stone-200'
+                      : ''
                   }`}
                 >
                   <textarea
                     ref={editorRef}
                     value={draftContent}
-                    onChange={(e) => updateDraftFields({ content: e.target.value })}
-                    placeholder="开始使用 Markdown 撰写技术笔记、语法总结或阅读体会..."
+                    onChange={(e) => {
+                      updateDraftFields({ content: e.target.value });
+                      syncFromEditorCursor(true);
+                    }}
+                    onKeyUp={() => syncFromEditorCursor(true)}
+                    onClick={() => syncFromEditorCursor(true)}
+                    onSelect={() => syncFromEditorCursor(true)}
+                    onFocus={() => syncFromEditorCursor(false)}
+                    placeholder="开始使用 Markdown 撰写技术笔记、语法总结或阅读体会（支持分栏光标跟随）..."
                     className="thin-scroll h-full w-full resize-none bg-white px-6 py-5 font-mono text-sm leading-relaxed text-stone-800 outline-none placeholder:text-stone-400"
                   />
                 </div>
               )}
 
               {viewMode !== 'edit' && (
-                <div className="thin-scroll min-h-0 flex-1 overflow-y-auto bg-[#faf7f2] px-7 py-5">
+                <div
+                  ref={previewContainerRef}
+                  onClick={handlePreviewClick}
+                  className="thin-scroll min-h-0 flex-1 overflow-y-auto bg-[#faf7f2] px-7 py-5"
+                >
                   {draftContent.trim() ? (
                     <div
                       className="note-markdown mx-auto max-w-3xl"
@@ -710,7 +772,7 @@ export function NotesLibraryView({ initialNoteId, onJumpToSource }: NotesLibrary
                     />
                   ) : (
                     <div className="flex h-full items-center justify-center text-xs text-stone-400">
-                      右侧将实时预览 Markdown 排版效果
+                      {isCompactSplit ? '下方' : '右侧'}将实时预览 Markdown 排版效果
                     </div>
                   )}
                 </div>

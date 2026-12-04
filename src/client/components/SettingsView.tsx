@@ -23,9 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
   DEFAULT_SHORTCUT_TOGGLE_NOTES,
+  DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR,
+  DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
   eventToShortcut,
   formatShortcutDisplay,
+  normalizeShortcut,
 } from '../../shared/shortcuts.js';
 import type {
   AnalysisMode,
@@ -59,6 +63,50 @@ interface SettingsViewProps {
   onOpenOnboarding?: () => void;
   onOpenUpdateModal?: (info: UpdateCheckResult) => void;
   onUpdateCheckCompleted?: (checkedAt: string) => void;
+}
+
+type ShortcutFieldKey =
+  | 'shortcutToggleNotes'
+  | 'shortcutToggleSidebars'
+  | 'shortcutToggleLeftSidebar'
+  | 'shortcutToggleRightSidebar';
+
+const SHORTCUT_ITEMS: Array<{
+  key: ShortcutFieldKey;
+  label: string;
+  desc: string;
+  defaultValue: string;
+}> = [
+  {
+    key: 'shortcutToggleNotes',
+    label: '显示 / 隐藏笔记栏',
+    desc: '收起时释放阅读区高度或侧栏空间，展开时自动聚焦笔记编辑框。',
+    defaultValue: DEFAULT_SHORTCUT_TOGGLE_NOTES,
+  },
+  {
+    key: 'shortcutToggleSidebars',
+    label: '一键隐藏 / 显示双侧栏',
+    desc: '同时将阅读栏左右两侧全部面板向各自方向收起，再次触发从两侧推入。',
+    defaultValue: DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
+  },
+  {
+    key: 'shortcutToggleLeftSidebar',
+    label: '隐藏 / 显示左侧栏区',
+    desc: '单独折叠或展开位于阅读栏左侧的辅助面板。',
+    defaultValue: DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
+  },
+  {
+    key: 'shortcutToggleRightSidebar',
+    label: '隐藏 / 显示右侧栏区',
+    desc: '单独折叠或展开位于阅读栏右侧的辅助面板。',
+    defaultValue: DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR,
+  },
+];
+
+/** 读取设置对象中指定快捷键字段的当前有效值（未配置过时回落默认值）。 */
+function resolveShortcutValue(target: AppSettings, item: { key: ShortcutFieldKey; defaultValue: string }): string {
+  const raw = target[item.key];
+  return raw === undefined ? item.defaultValue : raw;
 }
 
 const ANALYSIS_MODES: Array<{
@@ -122,7 +170,7 @@ export function SettingsView({
   const [mastered, setMastered] = useState<MasteredWordItem[]>([]);
   const [edgeVoices, setEdgeVoices] = useState<Array<{ id: string; label: string }>>([]);
   const [cloudVoices, setCloudVoices] = useState<Array<{ id: string; label: string }>>([]);
-  const [recordingKey, setRecordingKey] = useState<'shortcutToggleNotes' | null>(null);
+  const [recordingKey, setRecordingKey] = useState<ShortcutFieldKey | null>(null);
   const [shortcutHint, setShortcutHint] = useState<string | null>(null);
   const [shortcutSaving, setShortcutSaving] = useState(false);
   const [shortcutNotice, setShortcutNotice] = useState<{ ok: boolean; text: string } | null>(null);
@@ -168,17 +216,32 @@ export function SettingsView({
   }, [settings]);
 
   const persistShortcut = useCallback(
-    async (nextValue: string, feedbackText: string) => {
-      const prevValue = form.shortcutToggleNotes;
-      setForm((prev) => ({ ...prev, shortcutToggleNotes: nextValue }));
+    async (key: ShortcutFieldKey, nextValue: string, feedbackText: string) => {
+      const normalized = nextValue ? normalizeShortcut(nextValue) : '';
+      if (normalized) {
+        const conflictItem = SHORTCUT_ITEMS.find((item) => {
+          if (item.key === key) return false;
+          const existing = normalizeShortcut(resolveShortcutValue(form, item));
+          return Boolean(existing) && existing === normalized;
+        });
+        if (conflictItem) {
+          setShortcutHint(
+            `快捷键 ${formatShortcutDisplay(normalized)} 已被「${conflictItem.label}」占用，请换一组按键`
+          );
+          return;
+        }
+      }
+
+      const prevValue = form[key];
+      setForm((prev) => ({ ...prev, [key]: nextValue }));
       setShortcutSaving(true);
       setShortcutNotice(null);
       setShortcutHint(null);
       try {
-        await onSaveSettings({ shortcutToggleNotes: nextValue });
+        await onSaveSettings({ [key]: nextValue });
         setShortcutNotice({ ok: true, text: feedbackText });
       } catch (err) {
-        setForm((prev) => ({ ...prev, shortcutToggleNotes: prevValue }));
+        setForm((prev) => ({ ...prev, [key]: prevValue }));
         setShortcutNotice({
           ok: false,
           text: err instanceof Error ? err.message : '快捷键保存失败，请检查后台服务是否正常运行',
@@ -187,11 +250,12 @@ export function SettingsView({
         setShortcutSaving(false);
       }
     },
-    [form.shortcutToggleNotes, onSaveSettings]
+    [form, onSaveSettings]
   );
 
   useEffect(() => {
     if (!recordingKey) return;
+    const activeItem = SHORTCUT_ITEMS.find((item) => item.key === recordingKey);
     /** 捕获并校验录制过程中的组合快捷键输入。 */
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
@@ -204,17 +268,24 @@ export function SettingsView({
       }
 
       if ((e.key === 'Backspace' || e.key === 'Delete') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const targetKey = recordingKey;
         setRecordingKey(null);
-        void persistShortcut('', '已禁用底部笔记栏快捷键并自动保存');
+        void persistShortcut(
+          targetKey,
+          '',
+          `已禁用「${activeItem?.label ?? '快捷键'}」并自动保存`
+        );
         return;
       }
 
       const { shortcut, reason } = eventToShortcut(e);
       if (shortcut) {
+        const targetKey = recordingKey;
         setRecordingKey(null);
         void persistShortcut(
+          targetKey,
           shortcut,
-          `已自动保存为 ${formatShortcutDisplay(shortcut)}，返回阅读页即可使用`
+          `已将「${activeItem?.label ?? '快捷键'}」保存为 ${formatShortcutDisplay(shortcut)}，返回阅读页即可使用`
         );
       } else if (reason) {
         setShortcutHint(reason);
@@ -935,84 +1006,90 @@ export function SettingsView({
             </div>
           </div>
 
-          <div ref={recordingBoxRef} className="rounded-xl border border-stone-200 bg-stone-50/70 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-semibold text-stone-900">显示 / 隐藏底部笔记栏</div>
-                <div className="mt-0.5 text-[11px] text-stone-500">
-                  收起时彻底释放阅读区高度，展开时自动聚焦笔记编辑框。
+          <div ref={recordingBoxRef} className="space-y-2.5">
+            {SHORTCUT_ITEMS.map((item) => {
+              const currentValue = resolveShortcutValue(form, item);
+              const isRecording = recordingKey === item.key;
+              return (
+                <div
+                  key={item.key}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-stone-200 bg-stone-50/70 p-3.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-stone-900">{item.label}</div>
+                    <div className="mt-0.5 text-[11px] text-stone-500">{item.desc}</div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={shortcutSaving}
+                      onClick={() => {
+                        setShortcutHint(null);
+                        setShortcutNotice(null);
+                        setRecordingKey((prev) => (prev === item.key ? null : item.key));
+                      }}
+                      className={`min-w-[148px] rounded-xl border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-60 ${
+                        isRecording
+                          ? 'border-amber-500 bg-amber-50 text-amber-900 ring-2 ring-amber-200'
+                          : 'border-stone-300 bg-white text-stone-800 hover:border-amber-400 hover:bg-amber-50/30'
+                      }`}
+                    >
+                      {isRecording ? (
+                        '请按下新快捷键… (Esc 取消)'
+                      ) : currentValue ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>当前：</span>
+                          <kbd className="rounded bg-stone-100 px-1.5 py-0.5 font-sans text-[11px] text-stone-900 ring-1 ring-stone-200">
+                            {formatShortcutDisplay(currentValue)}
+                          </kbd>
+                        </span>
+                      ) : (
+                        <span className="text-stone-400">已禁用（点击录制）</span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={shortcutSaving}
+                      onClick={() => {
+                        setRecordingKey(null);
+                        void persistShortcut(item.key, '', `已禁用「${item.label}」并自动保存`);
+                      }}
+                      title="清空并禁用此快捷键"
+                      className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-600 hover:bg-stone-100 disabled:opacity-60"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      清除
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={shortcutSaving}
+                      onClick={() => {
+                        setRecordingKey(null);
+                        void persistShortcut(
+                          item.key,
+                          item.defaultValue,
+                          `已恢复「${item.label}」为默认快捷键 ${formatShortcutDisplay(item.defaultValue)} 并保存`
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 hover:bg-stone-100 disabled:opacity-60"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      恢复默认 ({formatShortcutDisplay(item.defaultValue)})
+                    </button>
+                  </div>
                 </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={shortcutSaving}
-                  onClick={() => {
-                    setShortcutHint(null);
-                    setShortcutNotice(null);
-                    setRecordingKey((prev) =>
-                      prev === 'shortcutToggleNotes' ? null : 'shortcutToggleNotes'
-                    );
-                  }}
-                  className={`min-w-[148px] rounded-xl border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-60 ${
-                    recordingKey === 'shortcutToggleNotes'
-                      ? 'border-amber-500 bg-amber-50 text-amber-900 ring-2 ring-amber-200'
-                      : 'border-stone-300 bg-white text-stone-800 hover:border-amber-400 hover:bg-amber-50/30'
-                  }`}
-                >
-                  {recordingKey === 'shortcutToggleNotes' ? (
-                    '请按下新快捷键… (Esc 取消)'
-                  ) : form.shortcutToggleNotes ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <span>当前：</span>
-                      <kbd className="rounded bg-stone-100 px-1.5 py-0.5 font-sans text-[11px] text-stone-900 ring-1 ring-stone-200">
-                        {formatShortcutDisplay(form.shortcutToggleNotes)}
-                      </kbd>
-                    </span>
-                  ) : (
-                    <span className="text-stone-400">已禁用（点击录制）</span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  disabled={shortcutSaving}
-                  onClick={() => {
-                    setRecordingKey(null);
-                    void persistShortcut('', '已禁用底部笔记栏快捷键并自动保存');
-                  }}
-                  title="清空并禁用此快捷键"
-                  className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-600 hover:bg-stone-100 disabled:opacity-60"
-                >
-                  <X className="h-3.5 w-3.5" />
-                  清除
-                </button>
-
-                <button
-                  type="button"
-                  disabled={shortcutSaving}
-                  onClick={() => {
-                    setRecordingKey(null);
-                    void persistShortcut(
-                      DEFAULT_SHORTCUT_TOGGLE_NOTES,
-                      `已恢复默认快捷键 ${formatShortcutDisplay(DEFAULT_SHORTCUT_TOGGLE_NOTES)} 并保存`
-                    );
-                  }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs text-stone-700 hover:bg-stone-100 disabled:opacity-60"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  恢复默认 ({formatShortcutDisplay(DEFAULT_SHORTCUT_TOGGLE_NOTES)})
-                </button>
-              </div>
-            </div>
+              );
+            })}
 
             {shortcutHint && (
-              <p className="mt-2 text-[11px] font-medium text-amber-800">{shortcutHint}</p>
+              <p className="mt-1 text-[11px] font-medium text-amber-800">{shortcutHint}</p>
             )}
             {shortcutNotice && (
               <p
-                className={`mt-2 flex items-center gap-1 text-[11px] font-medium ${
+                className={`mt-1 flex items-center gap-1 text-[11px] font-medium ${
                   shortcutNotice.ok ? 'text-emerald-700' : 'text-rose-600'
                 }`}
               >

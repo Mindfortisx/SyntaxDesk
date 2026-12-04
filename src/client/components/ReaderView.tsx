@@ -3,8 +3,11 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Columns3,
   Globe,
   Info,
+  Maximize2,
+  Minimize2,
   NotebookPen,
   Pause,
   Pencil,
@@ -23,11 +26,15 @@ import type {
   VocabFilterLevel,
   VocabItem,
 } from '../../shared/types.js';
-import { formatShortcutDisplay } from '../../shared/shortcuts.js';
+import {
+  DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
+  formatShortcutDisplay,
+} from '../../shared/shortcuts.js';
 import { api } from '../api.js';
 import { isLocalLlmConfigured } from '../constants/llmPresets.js';
 import { useQuickTranslation } from '../hooks/useQuickTranslation.js';
 import { useSpeech } from '../hooks/useSpeech.js';
+import { useWorkbenchLayout } from '../hooks/useWorkbenchLayout.js';
 import { applyGlossaryTermToWords, extractGlossaryHintsForText } from '../utils/glossary.js';
 import { formatGrammarNoteSnippet, formatQuoteSnippet } from '../utils/markdown.js';
 import { ArticlePane, type TextSelectionPayload } from './ArticlePane.js';
@@ -35,6 +42,8 @@ import { EditDocumentModal } from './EditDocumentModal.js';
 import { GrammarPanel } from './GrammarPanel.js';
 import { NoteDrawer, type NoteDrawerHandle } from './NoteDrawer.js';
 import { VocabPanel } from './VocabPanel.js';
+import { WorkbenchLayoutPopover } from './WorkbenchLayoutPopover.js';
+import { WorkbenchStage } from './WorkbenchStage.js';
 
 interface ReaderViewProps {
   document: DocumentDetail;
@@ -167,8 +176,14 @@ export function ReaderView({
   const [preanalyzePaused, setPreanalyzePaused] = useState(false);
   const [preanalyzeRunning, setPreanalyzeRunning] = useState(false);
   const noteDrawerRef = useRef<NoteDrawerHandle | null>(null);
+  const [notesExpanded, setNotesExpanded] = useState(false);
   const [noteDrawerState, setNoteDrawerState] = useState({ visible: false, charCount: 0 });
   const noteShortcutLabel = formatShortcutDisplay(settings.shortcutToggleNotes);
+  const sidebarsShortcutLabel = formatShortcutDisplay(
+    settings.shortcutToggleSidebars === undefined
+      ? DEFAULT_SHORTCUT_TOGGLE_SIDEBARS
+      : settings.shortcutToggleSidebars
+  );
   const docSourceUrl = /^https?:\/\//i.test(document.sourceRef) ? document.sourceRef : '';
   const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
   const restoredNoticeTimerRef = useRef<number | null>(null);
@@ -180,10 +195,15 @@ export function ReaderView({
   });
 
   const [showModeMenu, setShowModeMenu] = useState(false);
+  const [showLayoutMenu, setShowLayoutMenu] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
-  const [leftWidth, setLeftWidth] = useState(320);
-  const [rightWidth, setRightWidth] = useState(390);
-  const draggingSide = useRef<'left' | 'right' | null>(null);
+
+  const workbench = useWorkbenchLayout({
+    settings,
+    notesOpen: notesExpanded,
+    onBeforeDockChange: () => noteDrawerRef.current?.flushSave(),
+    onEnsureNotesExpanded: () => setNotesExpanded(true),
+  });
 
   const speech = useSpeech({ settings });
   const quickTranslation = useQuickTranslation(selection?.text || activeSentence?.text || null);
@@ -773,29 +793,6 @@ export function ReaderView({
     }, 2600);
   }, []);
 
-  // 监听左右分栏分隔条拖拽事件
-  useEffect(() => {
-    /** 拖拽移动时实时更新左栏或右栏面板宽度。 */
-    const onMove = (e: MouseEvent) => {
-      if (!draggingSide.current) return;
-      if (draggingSide.current === 'left') {
-        setLeftWidth(Math.max(250, Math.min(520, e.clientX)));
-      } else {
-        setRightWidth(Math.max(280, Math.min(540, window.innerWidth - e.clientX)));
-      }
-    };
-    /** 鼠标抬起时结束左右分栏宽度拖拽。 */
-    const onUp = () => {
-      draggingSide.current = null;
-    };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
-  }, []);
-
   const currentModeInfo =
     MODE_DESCRIPTIONS.find((m) => m.id === settings.analysisMode) ?? MODE_DESCRIPTIONS[0];
 
@@ -886,11 +883,73 @@ export function ReaderView({
 
           <button
             type="button"
-            onClick={() => noteDrawerRef.current?.toggle()}
+            onClick={workbench.toggleBothSidebars}
+            title={
+              sidebarsShortcutLabel
+                ? `一键隐藏 / 显示双侧栏 (${sidebarsShortcutLabel})`
+                : '一键隐藏 / 显示双侧栏'
+            }
+            className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
+              workbench.bothSidebarsCollapsed
+                ? 'border-amber-300 bg-amber-50 text-amber-900'
+                : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+            }`}
+          >
+            {workbench.bothSidebarsCollapsed ? (
+              <Minimize2 className="h-3.5 w-3.5 text-amber-700" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5 text-stone-600" />
+            )}
+            <span className="hidden sm:inline">
+              {workbench.bothSidebarsCollapsed ? '恢复侧栏' : '专注'}
+            </span>
+          </button>
+
+          <div className="relative">
+            <button
+              type="button"
+              data-layout-trigger="true"
+              onClick={() => setShowLayoutMenu((v) => !v)}
+              title="自定义词汇/阅读/语法/笔记四栏排放位置与宽幅"
+              className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
+                showLayoutMenu
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-stone-200 bg-stone-50 text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              <Columns3 className="h-3.5 w-3.5 text-amber-700" />
+              <span className="hidden sm:inline">布局</span>
+            </button>
+
+            <WorkbenchLayoutPopover
+              open={showLayoutMenu}
+              onClose={() => setShowLayoutMenu(false)}
+              layout={workbench.layout}
+              onApplyPreset={workbench.applyPreset}
+              onStepPane={workbench.stepPane}
+              onMovePane={workbench.movePane}
+              onChangeNotesDock={workbench.changeNotesDock}
+              onChangeArticleWidth={workbench.setArticleWidthMode}
+              onResetLayout={workbench.resetLayout}
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              const notesSideCollapsed =
+                (workbench.layout.notesDock === 'left' && workbench.layout.leftCollapsed) ||
+                (workbench.layout.notesDock === 'right' && workbench.layout.rightCollapsed);
+              if (notesExpanded && notesSideCollapsed) {
+                workbench.revealNotesSide();
+                return;
+              }
+              noteDrawerRef.current?.toggle();
+            }}
             title={
               noteShortcutLabel
-                ? `显示/隐藏底部笔记栏 (${noteShortcutLabel})`
-                : '显示/隐藏底部笔记栏'
+                ? `显示/隐藏笔记栏 (${noteShortcutLabel})`
+                : '显示/隐藏笔记栏'
             }
             className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium transition ${
               noteDrawerState.visible
@@ -1090,9 +1149,26 @@ export function ReaderView({
         </div>
       )}
 
-      {/* Three-Pane Body */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        <div style={{ width: leftWidth }} className="h-full shrink-0 overflow-hidden">
+      {/* 弹性工作台主体：支持四栏自由排布、双向滑动折叠与底部/侧栏自动适应笔记本 */}
+      <WorkbenchStage
+        containerRef={workbench.containerRef}
+        layout={workbench.layout}
+        sideGroups={workbench.sideGroups}
+        widths={workbench.widths}
+        visiblePanes={workbench.visiblePanes}
+        autoCollapsedPanes={workbench.autoCollapsedPanes}
+        hasLeftSidePanes={workbench.hasLeftSidePanes}
+        hasRightSidePanes={workbench.hasRightSidePanes}
+        isResizing={workbench.isResizing}
+        draggingPaneId={workbench.draggingPaneId}
+        dragOverPaneId={workbench.dragOverPaneId}
+        onStartSplitterDrag={workbench.startSplitterDrag}
+        onToggleLeftSidebar={workbench.toggleLeftSidebar}
+        onToggleRightSidebar={workbench.toggleRightSidebar}
+        onSetDraggingPaneId={workbench.setDraggingPaneId}
+        onSetDragOverPaneId={workbench.setDragOverPaneId}
+        onMovePane={workbench.movePane}
+        renderVocab={(dragHandleProps) => (
           <VocabPanel
             words={words}
             loading={vocabLoading}
@@ -1118,56 +1194,43 @@ export function ReaderView({
             onLookupWordAI={handleLookupWordAI}
             onSaveGlossaryTerm={handleSaveGlossaryTerm}
             lookingUpWordKey={lookingUpWordKey}
+            dragHandleProps={dragHandleProps}
           />
-        </div>
-
-        <div
-          onMouseDown={() => {
-            draggingSide.current = 'left';
-          }}
-          className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
-        />
-
-        {/* Center Article */}
-        <div className="min-w-0 flex-1 overflow-hidden">
-          <ArticlePane
-            documentId={document.id}
-            blocks={currentChapterBlocks}
-            activeSentenceId={activeSentence?.id ?? null}
-            speakingSentenceId={speech.activeSentenceId}
-            highlightedWord={highlightedWord}
-            lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
-            initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
-            initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
-            onRestoredPosition={handleRestoredPosition}
-            onSelectSentence={(sent) => {
-              setSelection(null);
-              setSelectionGrammar([]);
-              setGrammarError(null);
-              setActiveSentence(sent);
-            }}
-            onTextSelection={(payload) => {
-              setSelection(payload);
-              setSelectionGrammar([]);
-              setGrammarError(null);
-              setActiveSentence(null);
-            }}
-            onSpeakSelection={(text) => speech.speakSingleText(text)}
-            onDeepAnalyzeSelection={() => runSelectionAnalysis(false)}
-            onQuoteSelection={handleQuoteSelection}
-            onProgressChange={handleProgressChange}
-            onVisibleBlockIdsChange={setVisibleBlockIds}
-          />
-        </div>
-
-        <div
-          onMouseDown={() => {
-            draggingSide.current = 'right';
-          }}
-          className="w-1 cursor-col-resize bg-transparent transition hover:bg-amber-400/60"
-        />
-
-        <div style={{ width: rightWidth }} className="h-full shrink-0 overflow-hidden">
+        )}
+        renderReader={() => (
+          <div className="h-full w-full min-w-0">
+            <ArticlePane
+              documentId={document.id}
+              blocks={currentChapterBlocks}
+              activeSentenceId={activeSentence?.id ?? null}
+              speakingSentenceId={speech.activeSentenceId}
+              highlightedWord={highlightedWord}
+              lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
+              initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
+              initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
+              onRestoredPosition={handleRestoredPosition}
+              onSelectSentence={(sent) => {
+                setSelection(null);
+                setSelectionGrammar([]);
+                setGrammarError(null);
+                setActiveSentence(sent);
+              }}
+              onTextSelection={(payload) => {
+                setSelection(payload);
+                setSelectionGrammar([]);
+                setGrammarError(null);
+                setActiveSentence(null);
+              }}
+              onSpeakSelection={(text) => speech.speakSingleText(text)}
+              onDeepAnalyzeSelection={() => runSelectionAnalysis(false)}
+              onQuoteSelection={handleQuoteSelection}
+              onProgressChange={handleProgressChange}
+              onVisibleBlockIdsChange={setVisibleBlockIds}
+              widthMode={workbench.layout.articleWidthMode}
+            />
+          </div>
+        )}
+        renderGrammar={(dragHandleProps) => (
           <GrammarPanel
             grammarItems={displayedGrammar}
             loading={grammarLoading}
@@ -1203,6 +1266,7 @@ export function ReaderView({
             glossaryHints={glossaryHints}
             onQuoteQuickTranslation={handleQuoteQuickTranslation}
             onSaveGrammarToNote={handleSaveGrammarToNote}
+            dragHandleProps={dragHandleProps}
             onClickGrammarSentence={(sid) => {
               const found = chapterSentences.find((s) => s.id === sid);
               if (found) {
@@ -1211,18 +1275,46 @@ export function ReaderView({
               }
             }}
           />
-        </div>
-      </div>
-
-      <NoteDrawer
-        ref={noteDrawerRef}
-        documentId={document.id}
-        documentTitle={document.title}
-        sourceUrl={docSourceUrl}
-        toggleShortcut={settings.shortcutToggleNotes}
-        onOpenNotesLibrary={onOpenNotesLibrary}
-        onDrawerStateChange={setNoteDrawerState}
+        )}
+        renderNotes={(dragHandleProps) => (
+          <NoteDrawer
+            ref={noteDrawerRef}
+            documentId={document.id}
+            documentTitle={document.title}
+            sourceUrl={docSourceUrl}
+            toggleShortcut={settings.shortcutToggleNotes}
+            dock={workbench.layout.notesDock}
+            expanded={notesExpanded}
+            onExpandedChange={(open) => {
+              setNotesExpanded(open);
+              if (open) workbench.revealNotesSide();
+            }}
+            onChangeDock={workbench.changeNotesDock}
+            panelHeaderDragProps={dragHandleProps}
+            onOpenNotesLibrary={onOpenNotesLibrary}
+            onDrawerStateChange={setNoteDrawerState}
+          />
+        )}
       />
+
+      {workbench.layout.notesDock === 'bottom' && (
+        <NoteDrawer
+          ref={noteDrawerRef}
+          documentId={document.id}
+          documentTitle={document.title}
+          sourceUrl={docSourceUrl}
+          toggleShortcut={settings.shortcutToggleNotes}
+          dock="bottom"
+          expanded={notesExpanded}
+          onExpandedChange={(open) => {
+            setNotesExpanded(open);
+            if (open) workbench.revealNotesSide();
+          }}
+          onChangeDock={workbench.changeNotesDock}
+          onOpenNotesLibrary={onOpenNotesLibrary}
+          onDrawerStateChange={setNoteDrawerState}
+        />
+      )}
 
       {showEditModal && (
         <EditDocumentModal

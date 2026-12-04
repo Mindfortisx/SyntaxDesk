@@ -12,6 +12,8 @@ import type {
   NoteItem,
   NoteUpdateInput,
   ReadingSession,
+  RegionOcrRequest,
+  RegionOcrResult,
   ReviewRating,
   ReviewStats,
   SentenceItem,
@@ -654,6 +656,15 @@ export const api = {
   cancelUpdateDownload() {
     return requestJson<UpdateDownloadStatus>('/api/update/download-cancel', {
       method: 'POST',
+    });
+  },
+
+  /** 对伴读网页框选区域截图执行离线极速提字或 AI 表格/日志/图解识别。 */
+  recognizeRegion(payload: RegionOcrRequest) {
+    return requestJson<RegionOcrResult>('/api/ocr/region', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     });
   },
 };

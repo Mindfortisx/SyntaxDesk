@@ -24,6 +24,12 @@ import type {
 } from '../shared/types.js';
 import { countEnglishWords, countSentences, parsePlainTextToBlocks } from './services/ingest.js';
 import {
+  DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
+  DEFAULT_SHORTCUT_TOGGLE_NOTES,
+  DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR,
+  DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
+} from '../shared/shortcuts.js';
+import {
   clearKeyDecryptFailureFlag,
   decryptSettingSecrets,
   encryptSettingSecrets,
@@ -48,7 +54,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   cloudTtsApiKey: '',
   cloudTtsModel: 'tts-1',
   cloudTtsVoice: 'alloy',
-  shortcutToggleNotes: 'Mod+J',
+  shortcutToggleNotes: DEFAULT_SHORTCUT_TOGGLE_NOTES,
+  shortcutToggleSidebars: DEFAULT_SHORTCUT_TOGGLE_SIDEBARS,
+  shortcutToggleLeftSidebar: DEFAULT_SHORTCUT_TOGGLE_LEFT_SIDEBAR,
+  shortcutToggleRightSidebar: DEFAULT_SHORTCUT_TOGGLE_RIGHT_SIDEBAR,
   onboardingCompleted: false,
   readerTipsDismissed: false,
   lastUpdateCheckAt: '',
@@ -830,13 +839,44 @@ export function findDocumentNote(
   if (!cleanUrl) return null;
 
   if (!documentId.startsWith('web:')) {
-    const webRow = db
-      .prepare('SELECT * FROM notes WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1')
-      .get(`web:${cleanUrl}`) as Record<string, unknown> | undefined;
-    if (webRow) {
-      const id = String(webRow.id);
-      db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
-      return getNoteById(db, id);
+    const legacyKeys = [`web:${cleanUrl}`];
+    let host = '';
+    try {
+      host = new URL(cleanUrl).hostname.toLowerCase();
+      if (host && documentId !== `web-site:${host}`) {
+        legacyKeys.push(`web-site:${host}`);
+      }
+    } catch {
+      // 忽略非法 URL
+    }
+
+    for (const key of legacyKeys) {
+      const webRow = db
+        .prepare('SELECT * FROM notes WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1')
+        .get(key) as Record<string, unknown> | undefined;
+      if (webRow) {
+        const id = String(webRow.id);
+        db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
+        return getNoteById(db, id);
+      }
+    }
+
+    if (documentId.startsWith('web-site:') && host) {
+      const escapedHost = host.replace(/[\\%_]/g, '\\$&');
+      const legacyHostRow = db
+        .prepare(
+          `SELECT * FROM notes
+           WHERE (document_id LIKE ? ESCAPE '\\' OR document_id LIKE ? ESCAPE '\\')
+           ORDER BY updated_at DESC LIMIT 1`
+        )
+        .get(`web:https://${escapedHost}%`, `web:http://${escapedHost}%`) as
+        | Record<string, unknown>
+        | undefined;
+      if (legacyHostRow) {
+        const id = String(legacyHostRow.id);
+        db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
+        return getNoteById(db, id);
+      }
     }
   } else {
     const matchedByUrl = db

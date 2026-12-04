@@ -9,7 +9,14 @@ export interface SyntaxDeskDesktopBridge {
   openInFolder?: (targetPath: string) => Promise<boolean>;
   openInstaller?: (targetPath: string) => Promise<{ ok: boolean; action?: 'open' | 'reveal' }>;
   openExternal?: (url: string) => Promise<boolean>;
+  /** 桌面端受控重启。 */
   relaunchApp?: () => Promise<boolean>;
+  /** 截取网页选定区域并返回 PNG Base64 数据与像素尺寸。 */
+  captureRegion?: (payload: {
+    webviewContentsId?: number;
+    rect: { x: number; y: number; width: number; height: number };
+    hostRect?: { x: number; y: number; width: number; height: number };
+  }) => Promise<{ imageBase64: string; width: number; height: number } | null>;
 }
 
 export interface ElectronWebviewElement extends HTMLWebViewElement {
@@ -31,6 +38,7 @@ export interface ElectronWebviewElement extends HTMLWebViewElement {
   ) => number;
   stopFindInPage: (action: 'clearSelection' | 'keepSelection' | 'activateSelection') => void;
   send: (channel: string, ...args: unknown[]) => void;
+  getWebContentsId?: () => number;
 }
 
 declare global {

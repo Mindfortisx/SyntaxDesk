@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Check, Filter, Loader2, Pencil, Sparkles, Star, Volume2, X } from 'lucide-react';
+import { useState, type HTMLAttributes } from 'react';
+import { Check, Filter, GripVertical, Loader2, Pencil, Sparkles, Star, Volume2, X } from 'lucide-react';
 import type { VocabFilterLevel, VocabItem } from '../../shared/types.js';
 
 interface VocabPanelProps {
@@ -22,6 +22,7 @@ interface VocabPanelProps {
     payload: { fullName: string; meaning: string; domain: string }
   ) => Promise<void>;
   lookingUpWordKey?: string | null;
+  dragHandleProps?: HTMLAttributes<HTMLElement>;
 }
 
 const FILTER_OPTIONS: Array<{ value: VocabFilterLevel; label: string }> = [
@@ -51,6 +52,7 @@ export function VocabPanel({
   onLookupWordAI,
   onSaveGlossaryTerm,
   lookingUpWordKey,
+  dragHandleProps,
 }: VocabPanelProps) {
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const [editFullName, setEditFullName] = useState('');
@@ -72,17 +74,26 @@ export function VocabPanel({
   };
 
   return (
-    <aside className="flex h-full flex-col border-r border-stone-200 bg-white/85">
+    <aside className="flex h-full flex-col bg-white/85">
       {/* Header & Controls */}
       <div className="border-b border-stone-200/80 px-4 py-3">
         <div className="mb-2 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-stone-900">词汇与词形解析</h2>
-            <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {dragHandleProps && (
+              <span
+                {...dragHandleProps}
+                title="拖拽调整词汇栏在主行中的位置"
+                className="cursor-grab rounded p-0.5 text-stone-400 hover:bg-stone-100 hover:text-stone-700 active:cursor-grabbing"
+              >
+                <GripVertical className="h-3.5 w-3.5" />
+              </span>
+            )}
+            <h2 className="truncate text-sm font-semibold text-stone-900">词汇与词形解析</h2>
+            <span className="shrink-0 rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600">
               {words.length}
             </span>
           </div>
-          {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" />}
+          {loading && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-600" />}
         </div>
 
         {selectionLabel && (
@@ -99,8 +110,8 @@ export function VocabPanel({
           </div>
         )}
 
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[140px] flex-1">
             <Filter className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-stone-400" />
             <select
               value={filterLevel}

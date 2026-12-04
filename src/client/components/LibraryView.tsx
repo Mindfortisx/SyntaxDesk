@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   BookOpen,
   Clock,
@@ -7,9 +7,11 @@ import {
   Loader2,
   Pencil,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type { DocWebPoint, DocumentDetail, DocumentSummary } from '../../shared/types.js';
 import { api } from '../api.js';
@@ -26,7 +28,9 @@ interface LibraryViewProps {
 
 type ImportTab = 'url' | 'text' | 'file';
 
-/** 书架首页组件：负责文档列表管理以及网页、文本与多格式文件导入。 */
+type SourceFilter = 'all' | 'url' | 'file' | 'text';
+
+/** 书架首页组件：负责宽幅多列文档列表管理以及网页、文本与多格式文件导入。 */
 export function LibraryView({
   documents,
   docWebMap,
@@ -41,6 +45,8 @@ export function LibraryView({
   const [textTitle, setTextTitle] = useState('');
   const [textContent, setTextContent] = useState('');
   const [textFormat, setTextFormat] = useState<'auto' | 'text' | 'markdown' | 'html'>('auto');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -147,11 +153,26 @@ export function LibraryView({
     }
   };
 
+  const filteredDocuments = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return documents.filter((doc) => {
+      if (sourceFilter === 'url' && doc.sourceType !== 'url') return false;
+      if (sourceFilter === 'file' && doc.sourceType !== 'file') return false;
+      if (sourceFilter === 'text' && doc.sourceType !== 'text' && doc.sourceType !== 'sample') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        doc.title.toLowerCase().includes(q) || doc.sourceRef.toLowerCase().includes(q)
+      );
+    });
+  }, [documents, searchQuery, sourceFilter]);
+
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8">
-      <div className="grid gap-8 lg:grid-cols-12">
-        {/* Import Card */}
-        <section className="lg:col-span-5">
+    <div className="mx-auto w-full max-w-[1800px] px-6 py-7 xl:px-10">
+      <div className="flex flex-col gap-7 lg:flex-row lg:items-start">
+        {/* Import Card（大屏锁定合理宽度并吸顶，不随视口过度拉宽变形） */}
+        <section className="w-full shrink-0 lg:sticky lg:top-[76px] lg:w-[370px] xl:w-[400px]">
           <div className="rounded-2xl border border-stone-200/90 bg-white p-6 shadow-sm">
             <div className="mb-4 flex items-center gap-2">
               <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-amber-100 text-amber-800">
@@ -359,24 +380,79 @@ export function LibraryView({
           </div>
         </section>
 
-        {/* Reading History / Bookshelf */}
-        <section className="lg:col-span-7">
-          <div className="mb-4 flex items-center justify-between">
+        {/* Reading History / Bookshelf（吃满大屏剩余宽度，自适应 1→2→3 列卡片网格） */}
+        <section className="min-w-0 flex-1">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-semibold text-stone-900">我的精读书架</h2>
               <p className="text-xs text-stone-500">
-                共 {documents.length} 篇文档，自动记住上次阅读位置
+                共 {documents.length} 篇文档
+                {filteredDocuments.length !== documents.length
+                  ? `（当前筛选 ${filteredDocuments.length} 篇）`
+                  : ''}
+                ，自动记住上次阅读位置
               </p>
             </div>
+
+            {documents.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-stone-400" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="搜索标题或来源..."
+                    className="w-44 rounded-xl border border-stone-200 bg-white py-1.5 pr-7 pl-7 text-xs text-stone-800 outline-none focus:border-amber-600 sm:w-56"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      title="清空搜索"
+                      className="absolute top-2 right-2 text-stone-400 hover:text-stone-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center rounded-xl border border-stone-200 bg-white p-0.5 text-[11px]">
+                  {[
+                    { id: 'all' as const, label: '全部' },
+                    { id: 'url' as const, label: '网页' },
+                    { id: 'file' as const, label: '文件' },
+                    { id: 'text' as const, label: '文本' },
+                  ].map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setSourceFilter(item.id)}
+                      className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                        sourceFilter === item.id
+                          ? 'bg-stone-900 text-white'
+                          : 'text-stone-600 hover:bg-stone-100'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {documents.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-stone-300 bg-white/70 p-12 text-center text-sm text-stone-500">
               书架空空如也，从左侧导入一篇文章开始精读吧。
             </div>
+          ) : filteredDocuments.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-stone-300 bg-white/70 p-10 text-center text-xs text-stone-500">
+              当前搜索或来源筛选下暂无匹配文档，可清空筛选条件查看全部。
+            </div>
           ) : (
-            <div className="space-y-3">
-              {documents.map((doc) => {
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 2xl:grid-cols-3">
+              {filteredDocuments.map((doc) => {
                 const badge = sourceBadge(doc.sourceType);
                 const isWebDoc = doc.sourceType === 'url';
                 const webPoint = isWebDoc ? docWebMap?.[doc.id] : undefined;
@@ -415,7 +491,7 @@ export function LibraryView({
                   <div
                     key={doc.id}
                     onClick={() => onOpenDocument(doc.id)}
-                    className="group cursor-pointer rounded-2xl border border-stone-200/90 bg-white p-4 shadow-xs transition hover:border-amber-400 hover:shadow-md"
+                    className="group flex h-full cursor-pointer flex-col justify-between rounded-2xl border border-stone-200/90 bg-white p-4 shadow-xs transition hover:border-amber-400 hover:shadow-md"
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0 flex-1">

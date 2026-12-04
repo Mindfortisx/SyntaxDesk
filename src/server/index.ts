@@ -18,6 +18,7 @@ import type {
   AppSettings,
   NoteCreateInput,
   NoteUpdateInput,
+  RegionOcrMode,
   ReviewRating,
   SentenceItem,
   VocabFilterLevel,
@@ -65,6 +66,7 @@ import {
   parseEpubBuffer,
   parsePdfBuffer,
 } from './services/docParsers.js';
+import { recognizeRegionImage } from './services/regionOcr.js';
 import {
   detectLocalOllamaModels,
   lookupAcademicTermWithAI,
@@ -544,6 +546,28 @@ export function createApp(
       return c.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI 查词失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post('/api/ocr/region', async (c) => {
+    try {
+      const contentLength = Number(c.req.header('content-length') || '0');
+      if (Number.isFinite(contentLength) && contentLength > 12 * 1024 * 1024) {
+        return c.json({ error: '选区截图请求体积超过 12MB 上限，请缩小框选范围后重试。' }, 413);
+      }
+
+      const body = (await c.req.json()) as {
+        imageBase64?: string;
+        mode?: RegionOcrMode;
+      };
+      const imageBase64 = body.imageBase64 ?? '';
+      const mode: RegionOcrMode = body.mode ?? 'fast-text';
+      const settings = getSettings(db);
+      const result = await recognizeRegionImage(settings, { imageBase64, mode });
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '区域识图失败';
       return c.json({ error: message }, 400);
     }
   });

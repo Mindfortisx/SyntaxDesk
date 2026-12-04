@@ -223,6 +223,9 @@ export interface AppSettings {
   cloudTtsModel: string;
   cloudTtsVoice: string;
   shortcutToggleNotes: string;
+  shortcutToggleSidebars?: string;
+  shortcutToggleLeftSidebar?: string;
+  shortcutToggleRightSidebar?: string;
   onboardingCompleted?: boolean;
   readerTipsDismissed?: boolean;
   lastUpdateCheckAt?: string;
@@ -378,4 +381,20 @@ export interface UpdateDownloadStatus {
   backupFileName: string | null;
   usedMirror: boolean;
   error: string | null;
+}
+
+export type RegionOcrMode = 'fast-text' | 'ai-table' | 'ai-log' | 'ai-figure';
+
+export interface RegionOcrRequest {
+  imageBase64: string;
+  mode: RegionOcrMode;
+}
+
+export interface RegionOcrResult {
+  mode: RegionOcrMode;
+  engine: 'mac-vision' | 'cloud-vlm';
+  engineLabel: string;
+  text: string;
+  markdown: string;
+  note?: string;
 }

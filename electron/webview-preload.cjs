@@ -219,6 +219,10 @@ ipcRenderer.on('rc:request-content', () => {
 
 const IS_MAC = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 let toggleNotesShortcut = 'Mod+J';
+let toggleSidebarsShortcut = 'Mod+\\';
+let toggleLeftSidebarShortcut = 'Mod+[';
+let toggleRightSidebarShortcut = 'Mod+]';
+let regionOcrShortcut = 'Mod+Shift+X';
 
 const WV_CODE_KEY_MAP = {
   Backquote: '`',
@@ -280,8 +284,21 @@ function matchesWebviewShortcut(e, shortcut) {
 }
 
 ipcRenderer.on('rc:set-shortcuts', (_event, payload) => {
-  if (payload && typeof payload.toggleNotes === 'string') {
+  if (!payload || typeof payload !== 'object') return;
+  if (typeof payload.toggleNotes === 'string') {
     toggleNotesShortcut = payload.toggleNotes;
+  }
+  if (typeof payload.toggleSidebars === 'string') {
+    toggleSidebarsShortcut = payload.toggleSidebars;
+  }
+  if (typeof payload.toggleLeftSidebar === 'string') {
+    toggleLeftSidebarShortcut = payload.toggleLeftSidebar;
+  }
+  if (typeof payload.toggleRightSidebar === 'string') {
+    toggleRightSidebarShortcut = payload.toggleRightSidebar;
+  }
+  if (typeof payload.regionOcr === 'string') {
+    regionOcrShortcut = payload.regionOcr;
   }
 });
 
@@ -465,7 +482,7 @@ ipcRenderer.on('rc:restore-scroll', (_event, payload) => {
   restoreTimers.push(setTimeout(() => applyRestoreScroll(payload, gen), 1400));
 });
 
-// Forward configured notes-drawer shortcut when focus is inside the embedded webview
+// Forward configured workbench shortcuts when focus is inside the embedded webview
 window.addEventListener(
   'keydown',
   (e) => {
@@ -473,6 +490,30 @@ window.addEventListener(
       e.preventDefault();
       e.stopPropagation();
       ipcRenderer.sendToHost('rc:toggle-notes');
+      return;
+    }
+    if (matchesWebviewShortcut(e, toggleSidebarsShortcut)) {
+      e.preventDefault();
+      e.stopPropagation();
+      ipcRenderer.sendToHost('rc:toggle-sidebars');
+      return;
+    }
+    if (matchesWebviewShortcut(e, toggleLeftSidebarShortcut)) {
+      e.preventDefault();
+      e.stopPropagation();
+      ipcRenderer.sendToHost('rc:toggle-left-sidebar');
+      return;
+    }
+    if (matchesWebviewShortcut(e, toggleRightSidebarShortcut)) {
+      e.preventDefault();
+      e.stopPropagation();
+      ipcRenderer.sendToHost('rc:toggle-right-sidebar');
+      return;
+    }
+    if (matchesWebviewShortcut(e, regionOcrShortcut)) {
+      e.preventDefault();
+      e.stopPropagation();
+      ipcRenderer.sendToHost('rc:start-region-ocr');
     }
   },
   true

@@ -291,10 +291,52 @@ export function App() {
     setTab('notes');
   }, []);
 
+  /** 从全局笔记或页面锚点直接打开原网页伴读并定位目标子页。 */
+  const handleOpenNoteWebUrl = useCallback(
+    async (rawUrl: string) => {
+      const url = rawUrl.trim();
+      if (!url || !/^https?:\/\//i.test(url)) return;
+      if (!isDesktop) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+        return;
+      }
+
+      let matchedSummary: DocumentSummary | undefined;
+      try {
+        const targetHost = new URL(url).hostname.toLowerCase();
+        matchedSummary = documents.find((d) => {
+          if (d.sourceType !== 'url') return false;
+          try {
+            return new URL(d.sourceRef).hostname.toLowerCase() === targetHost;
+          } catch {
+            return d.sourceRef === url;
+          }
+        });
+      } catch {
+        // ignore
+      }
+
+      let linkedDoc: DocumentDetail | null = null;
+      if (matchedSummary) {
+        try {
+          const res = await api.getDocument(matchedSummary.id);
+          linkedDoc = res.document;
+        } catch {
+          linkedDoc = null;
+        }
+      }
+      setWebSession({ url, linkedDoc });
+      setTab('web');
+    },
+    [documents, isDesktop]
+  );
+
   /** 从全局笔记回跳至原英文文章或原网页伴读来源。 */
   const handleJumpToNoteSource = useCallback(
     async (note: NoteItem) => {
-      if (note.documentId && !note.documentId.startsWith('web:')) {
+      const isWebKey =
+        note.documentId?.startsWith('web:') || note.documentId?.startsWith('web-site:');
+      if (note.documentId && !isWebKey) {
         try {
           await openDocument(note.documentId);
           return;
@@ -306,15 +348,10 @@ export function App() {
         ? note.documentId.slice(4)
         : note.sourceUrl;
       if (url && /^https?:\/\//i.test(url)) {
-        if (isDesktop) {
-          setWebSession({ url, linkedDoc: null });
-          setTab('web');
-        } else {
-          window.open(url, '_blank', 'noopener,noreferrer');
-        }
+        await handleOpenNoteWebUrl(url);
       }
     },
-    [isDesktop, openDocument]
+    [handleOpenNoteWebUrl, openDocument]
   );
 
   /** 记录原网页伴读的当前网址滚动位置到本地及会话记忆表。 */
@@ -640,6 +677,7 @@ export function App() {
         <NotesLibraryView
           initialNoteId={activeNoteId}
           onJumpToSource={handleJumpToNoteSource}
+          onOpenWebUrl={handleOpenNoteWebUrl}
         />
       )}
 

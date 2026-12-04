@@ -4,18 +4,10 @@ import type { SentenceGrammar } from '../../shared/types.js';
 const FORBIDDEN_TAGS =
   'script, style, iframe, object, embed, form, input, button, textarea, select, link, meta, base, svg, math';
 const SAFE_URI_RE = /^(?:https?:\/\/|mailto:|#|\/)/i;
+export const WEB_MARKER_PREFIX = '> 📍 ';
 
-/** 将笔记 Markdown 安全渲染为 HTML，并清洗危险标签、事件属性与恶意协议链接。 */
-export function renderSafeMarkdown(md: string): string {
-  const source = md?.trim();
-  if (!source) return '';
-
-  const rawHtml = marked.parse(source, {
-    async: false,
-    gfm: true,
-    breaks: true,
-  }) as string;
-
+/** 对从 marked 渲染出的 HTML 做统一 XSS 白名单清洗，可选保留同步行号与页面标记属性。 */
+function sanitizeParsedHtml(rawHtml: string): string {
   if (typeof window === 'undefined' || typeof DOMParser === 'undefined') {
     return rawHtml;
   }
@@ -51,9 +43,198 @@ export function renderSafeMarkdown(md: string): string {
         el.setAttribute('rel', 'noopener noreferrer');
       }
     }
+    if (el.tagName === 'BLOCKQUOTE') {
+      const txt = (el.textContent || '').trim();
+      const firstLink = el.querySelector('a[href]');
+      const href = firstLink?.getAttribute('href') || '';
+      if (txt.startsWith('📍') && /^https?:\/\//i.test(href)) {
+        el.classList.add('note-page-marker');
+        firstLink?.setAttribute('data-web-marker-url', href);
+      }
+    }
   });
 
   return doc.body.innerHTML;
+}
+
+/** 统计字符串中换行符的数量，用于精确计算 Markdown 块的源码起止行号。 */
+function countNewlines(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+/** 为渲染后的单个 HTML 块首标签安全注入行号属性（兼容浏览器与无 DOM 环境）。 */
+function annotateRenderedBlockHtml(
+  blockHtml: string,
+  startLine: number,
+  endLine: number,
+  listItemRanges?: Array<{ start: number; end: number }>
+): string {
+  let annotated = blockHtml.replace(
+    /^(\s*<([a-zA-Z0-9-]+))(\b[^>]*)>/,
+    `$1 data-line-start="${startLine}" data-line-end="${endLine}"$3>`
+  );
+
+  if (listItemRanges && listItemRanges.length > 0) {
+    let idx = 0;
+    annotated = annotated.replace(/<li(\b[^>]*)>/gi, (_match, attrs: string) => {
+      const range = listItemRanges[idx];
+      idx += 1;
+      if (!range) return `<li${attrs}>`;
+      return `<li data-line-start="${range.start}" data-line-end="${range.end}"${attrs}>`;
+    });
+  }
+
+  return annotated;
+}
+
+/** 将笔记 Markdown 安全渲染为 HTML，并清洗危险标签、事件属性与恶意协议链接。 */
+export function renderSafeMarkdown(md: string): string {
+  const source = md?.trim();
+  if (!source) return '';
+
+  const rawHtml = marked.parse(source, {
+    async: false,
+    gfm: true,
+    breaks: true,
+  }) as string;
+
+  return sanitizeParsedHtml(rawHtml);
+}
+
+/** 将笔记 Markdown 渲染为附带源码起止行号与网页路标标识的安全 HTML，用于分栏精准跟随。 */
+export function renderSafeMarkdownWithLines(md: string): string {
+  if (!md || !md.trim()) return '';
+
+  const tokens = marked.lexer(md, { gfm: true, breaks: true });
+  let cursorLine = 1;
+  const htmlChunks: string[] = [];
+
+  for (const token of tokens) {
+    const raw = token.raw ?? '';
+    const rawNewlines = countNewlines(raw);
+    if (token.type === 'space') {
+      cursorLine += rawNewlines;
+      continue;
+    }
+
+    const trimmedRaw = raw.replace(/\n+$/, '');
+    const innerNewlines = countNewlines(trimmedRaw);
+    const startLine = cursorLine;
+    const endLine = startLine + innerNewlines;
+
+    let itemRanges: Array<{ start: number; end: number }> | undefined;
+    if (token.type === 'list' && 'items' in token && Array.isArray(token.items)) {
+      itemRanges = [];
+      let itemLine = startLine;
+      for (const item of token.items) {
+        const itemRaw = item.raw ?? '';
+        const itemInner = countNewlines(itemRaw.replace(/\n+$/, ''));
+        itemRanges.push({ start: itemLine, end: itemLine + itemInner });
+        itemLine += countNewlines(itemRaw);
+      }
+    }
+
+    const parsedBlock = marked.parser([token], { gfm: true, breaks: true });
+    htmlChunks.push(annotateRenderedBlockHtml(parsedBlock, startLine, endLine, itemRanges));
+    cursorLine += rawNewlines;
+  }
+
+  return sanitizeParsedHtml(htmlChunks.join('\n'));
+}
+
+/** 根据网页 URL 提取稳定的站点级连续笔记归属键，使同站跨子页共享一篇笔记。 */
+export function extractNoteSiteKey(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return 'web-site:unknown';
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host ? `web-site:${host}` : `web:${trimmed}`;
+  } catch {
+    return `web:${trimmed}`;
+  }
+}
+
+/** 将网页标题与地址格式化为标准 Markdown 页面路标引用行。 */
+export function formatWebPageMarker(title: string, url: string): string {
+  const cleanTitle = (title || url)
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\[/g, '(')
+    .replace(/\]/g, ')')
+    .trim()
+    .slice(0, 96);
+  const cleanUrl = url.trim();
+  return `${WEB_MARKER_PREFIX}[${cleanTitle || cleanUrl}](${cleanUrl})`;
+}
+
+const TRAILING_MARKER_RE = /(?:^|\n)(> 📍 \[[^\n]*\]\((https?:\/\/[^\s)]+)\))\s*$/;
+
+/** 在翻页时智能落位或原地更新末尾空白页面路标，防止连续跳页造成笔记刷屏。 */
+export function upsertWebPageMarker(
+  existingContent: string,
+  params: { title: string; url: string }
+): { content: string; markerUrl: string; action: 'inserted' | 'updated' | 'skipped' } {
+  const targetUrl = params.url.trim();
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+    return { content: existingContent, markerUrl: targetUrl, action: 'skipped' };
+  }
+
+  const nextMarker = formatWebPageMarker(params.title, targetUrl);
+  const trimmedEnd = existingContent.replace(/\s+$/, '');
+  if (!trimmedEnd) {
+    return { content: existingContent, markerUrl: targetUrl, action: 'skipped' };
+  }
+
+  const trailingMatch = trimmedEnd.match(TRAILING_MARKER_RE);
+  if (trailingMatch) {
+    const prevUrl = trailingMatch[2];
+    if (prevUrl === targetUrl) {
+      return { content: existingContent, markerUrl: targetUrl, action: 'skipped' };
+    }
+    const prefix = trimmedEnd.slice(0, trimmedEnd.length - trailingMatch[1].length).replace(/\s+$/, '');
+    const updated = prefix ? `${prefix}\n\n${nextMarker}\n\n` : `${nextMarker}\n\n`;
+    return { content: updated, markerUrl: targetUrl, action: 'updated' };
+  }
+
+  return {
+    content: `${trimmedEnd}\n\n${nextMarker}\n\n`,
+    markerUrl: targetUrl,
+    action: 'inserted',
+  };
+}
+
+/** 在编辑器当前光标位置插入一枚可点击跳转的网页路标锚点并返回新光标位置。 */
+export function insertWebPageMarkerAtCursor(
+  existingContent: string,
+  cursorOffset: number,
+  params: { title: string; url: string }
+): { content: string; nextCursor: number } {
+  const marker = formatWebPageMarker(params.title, params.url);
+  const safeOffset = Math.max(0, Math.min(existingContent.length, cursorOffset));
+  const before = existingContent.slice(0, safeOffset);
+  const after = existingContent.slice(safeOffset);
+  const needLeadingBreak = before.length > 0 && !before.endsWith('\n\n')
+    ? before.endsWith('\n')
+      ? '\n'
+      : '\n\n'
+    : '';
+  const needTrailingBreak = after.length > 0 && !after.startsWith('\n\n')
+    ? after.startsWith('\n')
+      ? '\n'
+      : '\n\n'
+    : after.length === 0
+      ? '\n\n'
+      : '';
+  const insertion = `${needLeadingBreak}${marker}${needTrailingBreak}`;
+  const nextContent = `${before}${insertion}${after}`;
+  return {
+    content: nextContent,
+    nextCursor: before.length + insertion.length,
+  };
 }
 
 /** 将文档标题或来源 URL 格式化为 Markdown 来源标注文本。 */

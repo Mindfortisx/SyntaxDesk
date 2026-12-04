@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, safeStorage, shell } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, safeStorage, shell, webContents } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -87,7 +87,21 @@ async function startEmbeddedBackend() {
   return embeddedServer.url;
 }
 
-/** 注册桌面端受控文件对话框、目录打开与应用重启 IPC 通道。 */
+/** 校验并规整区域截图矩形坐标（长宽限制在 8 到 8000 CSS 像素之间）。 */
+function sanitizeCaptureRect(rect) {
+  if (!rect || typeof rect !== 'object') return null;
+  const x = Math.round(Number(rect.x));
+  const y = Math.round(Number(rect.y));
+  const width = Math.round(Number(rect.width));
+  const height = Math.round(Number(rect.height));
+  if (![x, y, width, height].every(Number.isFinite)) return null;
+  if (x < 0 || y < 0 || width < 8 || height < 8 || width > 8000 || height > 8000) {
+    return null;
+  }
+  return { x, y, width, height };
+}
+
+/** 注册桌面端受控文件对话框、目录打开、区域截图与应用重启 IPC 通道。 */
 function registerDesktopIpcHandlers() {
   if (ipcRegistered) return;
   ipcRegistered = true;
@@ -209,6 +223,51 @@ function registerDesktopIpcHandlers() {
     app.relaunch();
     app.exit(0);
     return true;
+  });
+
+  ipcMain.handle('syntaxdesk:capture-region', async (event, payload) => {
+    const safeRect = sanitizeCaptureRect(payload && payload.rect);
+    if (!safeRect) return null;
+
+    let targetImg = null;
+    const guestId = payload && payload.webviewContentsId;
+    if (typeof guestId === 'number' && Number.isInteger(guestId)) {
+      const guest = webContents.fromId(guestId);
+      if (
+        guest &&
+        !guest.isDestroyed() &&
+        guest.hostWebContents &&
+        guest.hostWebContents.id === event.sender.id
+      ) {
+        try {
+          targetImg = await guest.capturePage(safeRect);
+        } catch {
+          targetImg = null;
+        }
+      }
+    }
+
+    if ((!targetImg || targetImg.isEmpty()) && payload && payload.hostRect) {
+      const safeHostRect = sanitizeCaptureRect(payload.hostRect);
+      if (safeHostRect && event.sender && !event.sender.isDestroyed()) {
+        try {
+          targetImg = await event.sender.capturePage(safeHostRect);
+        } catch {
+          targetImg = null;
+        }
+      }
+    }
+
+    if (!targetImg || targetImg.isEmpty()) {
+      return null;
+    }
+
+    const size = targetImg.getSize();
+    return {
+      imageBase64: targetImg.toPNG().toString('base64'),
+      width: size.width,
+      height: size.height,
+    };
   });
 }
 
