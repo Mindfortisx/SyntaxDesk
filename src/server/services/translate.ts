@@ -5,32 +5,46 @@ import { extractLocalVocab } from './vocab.js';
 const MAX_TRANSLATE_CHARS = 2400;
 const CHUNK_LIMIT = 420;
 
-/** 按句子和词边界将长段英文切分为符合免费翻译接口长度上限的分片数组。 */
+/** 按句子和词边界将长段英文切分为符合免费翻译接口长度上限的分片数组；超长无空格文本按上限完整分段而不截断。 */
 export function splitIntoChunks(rawText: string, maxLen = CHUNK_LIMIT): string[] {
+  const limit = Math.max(1, Math.floor(maxLen));
   const normalized = rawText.replace(/\s+/g, ' ').trim();
   if (!normalized) return [];
-  if (normalized.length <= maxLen) return [normalized];
+  if (normalized.length <= limit) return [normalized];
 
   const sentenceSegmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
   const pieces: string[] = [];
   for (const part of sentenceSegmenter.segment(normalized)) {
     const seg = part.segment.trim();
     if (!seg) continue;
-    if (seg.length <= maxLen) {
+    if (seg.length <= limit) {
       pieces.push(seg);
       continue;
     }
-    // Split overlong sentence on word boundaries
+    // Split overlong sentence on word boundaries, and chunk contiguous overlong tokens completely
     const words = seg.split(/\s+/);
     let buf = '';
     for (const w of words) {
-      if (!buf) {
-        buf = w.slice(0, maxLen);
-      } else if (buf.length + 1 + w.length <= maxLen) {
+      if (w.length > limit) {
+        if (buf) {
+          pieces.push(buf);
+          buf = '';
+        }
+        for (let offset = 0; offset < w.length; offset += limit) {
+          const slice = w.slice(offset, offset + limit);
+          if (slice.length === limit) {
+            pieces.push(slice);
+          } else {
+            buf = slice;
+          }
+        }
+      } else if (!buf) {
+        buf = w;
+      } else if (buf.length + 1 + w.length <= limit) {
         buf = `${buf} ${w}`;
       } else {
         pieces.push(buf);
-        buf = w.slice(0, maxLen);
+        buf = w;
       }
     }
     if (buf) pieces.push(buf);
@@ -41,7 +55,7 @@ export function splitIntoChunks(rawText: string, maxLen = CHUNK_LIMIT): string[]
   for (const piece of pieces) {
     if (!current) {
       current = piece;
-    } else if (current.length + 1 + piece.length <= maxLen) {
+    } else if (current.length + 1 + piece.length <= limit) {
       current = `${current} ${piece}`;
     } else {
       chunks.push(current);

@@ -872,6 +872,49 @@ test('splitIntoChunks and POST /api/translate/quick handle chunking, validation,
   db.close();
 });
 
+test('splitIntoChunks preserves every character of overlong contiguous tokens (419/420/421/500) and surrounding words', () => {
+  // 1) 使用非相同字符序列验证长度边界与精确顺序还原，避免重复字符掩盖错位或截断
+  const buildSequence = (len: number) =>
+    Array.from({ length: len }, (_, i) => String.fromCharCode(65 + (i % 26))).join('');
+
+  for (const len of [419, 420]) {
+    const input = buildSequence(len);
+    const out = splitIntoChunks(input);
+    assert.equal(out.length, 1);
+    assert.equal(out[0], input);
+  }
+
+  const seq421 = buildSequence(421);
+  const chunks421 = splitIntoChunks(seq421);
+  assert.equal(chunks421.length, 2);
+  assert.equal(chunks421[0].length, 420);
+  assert.equal(chunks421[1].length, 1);
+  assert.ok(chunks421.every((c) => c.length <= 420));
+  assert.equal(chunks421.join(''), seq421);
+
+  const seq500 = buildSequence(500);
+  const chunks500 = splitIntoChunks(seq500);
+  assert.equal(chunks500.length, 2);
+  assert.equal(chunks500[0].length, 420);
+  assert.equal(chunks500[1].length, 80);
+  assert.ok(chunks500.every((c) => c.length <= 420));
+  assert.equal(chunks500.join(''), seq500);
+
+  // 2) 前后均有普通英文单词的句子包含超长无空格标识符/URL，整句与长串尾部均完整保留
+  const longIdentifier = `https://example.org/docs/${buildSequence(475)}`;
+  const mixedSentence = `Before opening ${longIdentifier} verify the checksum carefully.`;
+  const mixedChunks = splitIntoChunks(mixedSentence);
+  assert.ok(mixedChunks.length >= 2);
+  assert.ok(mixedChunks.every((c) => c.length <= 420));
+  assert.equal(mixedChunks[0], 'Before opening');
+  assert.ok(mixedChunks[mixedChunks.length - 1].endsWith('verify the checksum carefully.'));
+  assert.equal(
+    mixedChunks.join('').replace(/\s+/g, ''),
+    mixedSentence.replace(/\s+/g, ''),
+    '超长词及前后所有普通英文单词字符均不得被截断丢弃'
+  );
+});
+
 test('SM-2 scheduler transitions, ease bounds, and interval progression work accurately', () => {
   const baseNow = new Date('2026-11-30T08:00:00.000Z');
 
