@@ -60,7 +60,7 @@ export function App() {
   const [focusSentenceId, setFocusSentenceId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [serverPlatform, setServerPlatform] = useState<string>('');
-  const [appVersion, setAppVersion] = useState<string>('0.1.7');
+  const [appVersion, setAppVersion] = useState<string>('0.1.8');
   const [dueCount, setDueCount] = useState<number>(0);
   const [dictStats, setDictStats] = useState<DictStats>({
     totalCount: 0,
