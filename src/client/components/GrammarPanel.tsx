@@ -17,7 +17,7 @@ import {
   Star,
   Volume2,
 } from 'lucide-react';
-import type { SentenceGrammar, SentenceItem } from '../../shared/types.js';
+import type { QuickTranslateMode, SentenceGrammar, SentenceItem } from '../../shared/types.js';
 import type { QuickTranslationState } from '../hooks/useQuickTranslation.js';
 
 interface GrammarPanelProps {
@@ -55,6 +55,8 @@ interface GrammarPanelProps {
   onSpeakSentence: (sentence: SentenceItem) => void;
   onClickGrammarSentence: (sentenceId: string) => void;
   quickTranslation?: QuickTranslationState | null;
+  quickTranslateMode?: QuickTranslateMode;
+  onToggleQuickTranslateMode?: (nextMode: QuickTranslateMode) => Promise<void> | void;
   glossaryHints?: Array<{ term: string; fullName?: string; meaning: string }>;
   onQuoteQuickTranslation?: (sourceText: string, translatedText: string) => void;
   onSaveGrammarToNote?: (grammar: SentenceGrammar) => void;
@@ -92,6 +94,8 @@ export function GrammarPanel({
   onSpeakSentence,
   onClickGrammarSentence,
   quickTranslation,
+  quickTranslateMode = 'local_only',
+  onToggleQuickTranslateMode,
   glossaryHints,
   onQuoteQuickTranslation,
   onSaveGrammarToNote,
@@ -259,7 +263,11 @@ export function GrammarPanel({
               className="flex min-w-0 items-center gap-1.5 text-left text-xs font-semibold text-sky-950 hover:text-sky-700"
             >
               <Languages className="h-3.5 w-3.5 shrink-0 text-sky-700" />
-              <span className="truncate">选中即时翻译（免 AI）</span>
+              <span className="truncate">
+                {quickTranslateMode === 'online_free'
+                  ? '选中即时翻译（联网公共接口）'
+                  : '选中词义速览（仅本地）'}
+              </span>
               {isQuickCollapsed ? (
                 <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sky-600" />
               ) : (
@@ -268,9 +276,31 @@ export function GrammarPanel({
             </button>
 
             <div className="flex shrink-0 items-center gap-1">
+              {onToggleQuickTranslateMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void onToggleQuickTranslateMode(
+                      quickTranslateMode === 'online_free' ? 'local_only' : 'online_free'
+                    )
+                  }
+                  title={
+                    quickTranslateMode === 'online_free'
+                      ? '关闭第三方联网翻译，切回纯本地离线词典（不上传原文）'
+                      : '开启后将向 MyMemory/Google 公共免费接口发送选中片段获取整句译文'
+                  }
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition ${
+                    quickTranslateMode === 'online_free'
+                      ? 'bg-sky-200/80 text-sky-950 hover:bg-sky-200'
+                      : 'bg-white/90 text-stone-700 ring-1 ring-stone-200 hover:bg-stone-100'
+                  }`}
+                >
+                  {quickTranslateMode === 'online_free' ? '切回仅本地' : '开启联网翻译'}
+                </button>
+              )}
               {quickTranslation.engine && (
                 <span className="rounded bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-sky-800">
-                  {quickTranslation.engine === 'local_dict' ? '离线词典' : quickTranslation.engine}
+                  {quickTranslation.engine === 'local_dict' ? '仅本地词典' : quickTranslation.engine}
                 </span>
               )}
               {quickTranslation.cached && !isQuickCollapsed && (

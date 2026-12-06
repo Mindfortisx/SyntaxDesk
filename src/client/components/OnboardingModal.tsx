@@ -199,7 +199,7 @@ export function OnboardingModal({
                 <div>
                   <h3 className="text-sm font-semibold text-stone-900">连接大模型，或者先免配置离线试用</h3>
                   <p className="mt-0.5 text-xs text-stone-500">
-                    点选下方常用预设自动填好接口地址；不填 API Key 也可以直接体验离线词典与示范文章精析样例。
+                    点选下方常用预设自动填好接口地址；不填 API Key 也可以先本地离线试用，点句仅查本地词典且不向第三方发送任何原文。
                   </p>
                 </div>
               </div>
@@ -332,7 +332,10 @@ export function OnboardingModal({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setStep(2)}
+                    onClick={() => {
+                      void onSaveSettings({ quickTranslateMode: 'local_only' });
+                      setStep(2);
+                    }}
                     className="text-xs font-medium text-stone-600 hover:text-stone-900"
                   >
                     暂不配置，先离线体验 →

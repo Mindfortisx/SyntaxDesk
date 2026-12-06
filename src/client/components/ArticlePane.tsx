@@ -317,7 +317,18 @@ export function ArticlePane({
     };
   }, [documentId]);
 
-  /** 将段内句子列表渲染为可点击、可同步高亮的交互行内节点。 */
+  /** 选中指定句子并同步触发右侧句法解析与阅读进度锚点更新。 */
+  const activateSentence = (s: SentenceItem) => {
+    setFloatingBar(null);
+    onSelectSentence(s);
+    const snap = captureCurrentPosition(s.id);
+    if (snap) {
+      snap.dirty = false;
+      onProgressChangeRef.current(snap.ratio, s.id, snap.scrollY, false);
+    }
+  };
+
+  /** 将段内句子列表渲染为支持鼠标点击与键盘回车/空格选择的交互行内节点。 */
   const renderSentences = (sentences: SentenceItem[]) =>
     sentences.map((s) => {
       const isSpeaking = speakingSentenceId === s.id;
@@ -325,20 +336,24 @@ export function ArticlePane({
       return (
         <span
           key={s.id}
+          role="button"
+          tabIndex={0}
+          aria-pressed={isActive}
           data-sentence-id={s.id}
           onClick={(e) => {
             const sel = window.getSelection();
             if (sel && !sel.isCollapsed && sel.toString().trim().length > 1) return;
             e.stopPropagation();
-            setFloatingBar(null);
-            onSelectSentence(s);
-            const snap = captureCurrentPosition(s.id);
-            if (snap) {
-              snap.dirty = false;
-              onProgressChangeRef.current(snap.ratio, s.id, snap.scrollY, false);
+            activateSentence(s);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              activateSentence(s);
             }
           }}
-          className={`cursor-pointer rounded px-0.5 transition-colors ${
+          className={`cursor-pointer rounded px-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
             isSpeaking
               ? 'bg-amber-200/80 text-stone-950 ring-1 ring-amber-400'
               : isActive

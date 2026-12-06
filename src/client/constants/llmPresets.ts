@@ -98,7 +98,18 @@ export function isLocalLlmConfigured(settings: AppSettings): boolean {
   }
 }
 
-/** 将所选模型预设安全合并进当前设置表单对象中。 */
+/** 提取大模型端点 URL 的协议与主机端口标识，用于判断是否切换了不同服务商。 */
+function extractEndpointOrigin(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).origin.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+/** 将所选模型预设安全合并进当前设置表单对象中；跨服务商切换时清空原 OpenAI 兼容密钥。 */
 export function applyLlmPresetToForm(form: AppSettings, preset: LlmPreset): AppSettings {
   if (preset.provider === 'gemini') {
     return {
@@ -107,10 +118,17 @@ export function applyLlmPresetToForm(form: AppSettings, preset: LlmPreset): AppS
       geminiModel: preset.defaultModel,
     };
   }
+
+  const prevOrigin = extractEndpointOrigin(form.openaiBaseUrl);
+  const nextOrigin = extractEndpointOrigin(preset.baseUrl);
+  const switchedProviderOrigin = Boolean(prevOrigin && prevOrigin !== nextOrigin);
+
   return {
     ...form,
     llmProvider: 'openai_compat',
     openaiBaseUrl: preset.baseUrl,
     openaiModel: preset.defaultModel,
+    // 切换不同 OpenAI 兼容服务商或切往免密钥本地端点时，清空旧密钥防止误发到第三方地址
+    openaiApiKey: !preset.requiresKey || switchedProviderOrigin ? '' : form.openaiApiKey,
   };
 }

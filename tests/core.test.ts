@@ -76,8 +76,10 @@ import {
   extractNoteSiteKey,
   insertWebPageMarkerAtCursor,
   renderSafeMarkdownWithLines,
+  shouldPreserveDirtyNoteDraft,
   upsertWebPageMarker,
 } from '../src/client/utils/markdown.js';
+import { LLM_PRESETS, applyLlmPresetToForm } from '../src/client/constants/llmPresets.js';
 import { computeSm2NextState } from '../src/shared/srsMath.js';
 import {
   assertSafePublicUrl,
@@ -1783,4 +1785,135 @@ test('POST /api/ocr/region validates request payloads and error handling', async
   assert.ok(badImageJson.error.includes('PNG'));
 
   db.close();
+});
+
+test('shouldPreserveDirtyNoteDraft protects active unsaved edits from search refresh overwrite', () => {
+  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, 'note-1'), true);
+  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: false }, 'note-1'), false);
+  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, 'note-2'), false);
+  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, null), false);
+  assert.equal(shouldPreserveDirtyNoteDraft(null, 'note-1'), false);
+});
+
+test('applyLlmPresetToForm clears old OpenAI-compatible API key when switching provider presets', () => {
+  const deepseekPreset = LLM_PRESETS.find((p) => p.id === 'deepseek')!;
+  const openaiPreset = LLM_PRESETS.find((p) => p.id === 'openai')!;
+  const ollamaPreset = LLM_PRESETS.find((p) => p.id === 'ollama')!;
+  const geminiPreset = LLM_PRESETS.find((p) => p.id === 'gemini')!;
+
+  const baseForm = {
+    ...DEFAULT_SETTINGS,
+    llmProvider: 'openai_compat' as const,
+    openaiBaseUrl: deepseekPreset.baseUrl,
+    openaiApiKey: 'sk-deepseek-secret-123',
+    geminiApiKey: 'AIza-gemini-key-456',
+  };
+
+  // 1) 同服务商重选保留已填密钥
+  const sameOrigin = applyLlmPresetToForm(baseForm, deepseekPreset);
+  assert.equal(sameOrigin.openaiApiKey, 'sk-deepseek-secret-123');
+
+  // 2) 从 DeepSeek 切到 OpenAI 时必须清空旧密钥防止外发到新地址
+  const switchedOpenai = applyLlmPresetToForm(baseForm, openaiPreset);
+  assert.equal(switchedOpenai.openaiBaseUrl, openaiPreset.baseUrl);
+  assert.equal(switchedOpenai.openaiApiKey, '');
+
+  // 3) 切到免密钥本机 Ollama 时清空旧密钥
+  const switchedOllama = applyLlmPresetToForm(baseForm, ollamaPreset);
+  assert.equal(switchedOllama.openaiBaseUrl, ollamaPreset.baseUrl);
+  assert.equal(switchedOllama.openaiApiKey, '');
+
+  // 4) 切到 Gemini 保留原 Gemini Key，不会把 DeepSeek 密钥污染到 Gemini
+  const switchedGemini = applyLlmPresetToForm(baseForm, geminiPreset);
+  assert.equal(switchedGemini.llmProvider, 'gemini');
+  assert.equal(switchedGemini.geminiApiKey, 'AIza-gemini-key-456');
+});
+
+test('quickTranslate defaults to local_only without external fetch and only calls network when online_free is enabled', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+  const originalFetch = globalThis.fetch;
+  const externalCalls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    externalCalls.push(url);
+    return new Response(
+      JSON.stringify({
+        responseStatus: 200,
+        responseData: { translatedText: '已开启联网翻译结果' },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    // 1) 默认处于 local_only，禁止向 MyMemory / Google 发送未缓存原文
+    assert.equal(getSettings(db).quickTranslateMode, 'local_only');
+    const localResp = await app.request('/api/translate/quick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Confidential internal kernel architecture overview.' }),
+    });
+    assert.equal(localResp.status, 200);
+    const localJson = (await localResp.json()) as {
+      translation: string;
+      engine: string;
+      cached: boolean;
+    };
+    assert.equal(localJson.engine, 'local_dict');
+    assert.equal(localJson.cached, false);
+    assert.equal(externalCalls.length, 0, 'local_only mode must not call external translation APIs');
+
+    // 2) 用户显式开启 online_free 后才允许访问免费翻译接口并写入本地缓存
+    const putResp = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quickTranslateMode: 'online_free' }),
+    });
+    assert.equal(putResp.status, 200);
+
+    const onlineResp = await app.request('/api/translate/quick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Confidential internal kernel architecture overview.' }),
+    });
+    assert.equal(onlineResp.status, 200);
+    const onlineJson = (await onlineResp.json()) as {
+      translation: string;
+      engine: string;
+    };
+    assert.equal(onlineJson.engine, 'MyMemory');
+    assert.equal(onlineJson.translation, '已开启联网翻译结果');
+    assert.equal(externalCalls.length, 1);
+    assert.match(externalCalls[0], /mymemory\.translated\.net/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
+});
+
+test('ArticlePane keyboard selection, WorkbenchStage inert hidden panes, and FlashcardReview load error state', async () => {
+  const articleSrc = await fs.readFile(
+    path.join(process.cwd(), 'src', 'client', 'components', 'ArticlePane.tsx'),
+    'utf8'
+  );
+  assert.match(articleSrc, /role="button"/);
+  assert.match(articleSrc, /tabIndex=\{0\}/);
+  assert.match(articleSrc, /onKeyDown=\{/);
+
+  const stageSrc = await fs.readFile(
+    path.join(process.cwd(), 'src', 'client', 'components', 'WorkbenchStage.tsx'),
+    'utf8'
+  );
+  assert.match(stageSrc, /inert=\{isHidden\}/);
+  assert.match(stageSrc, /aria-hidden=\{isHidden\}/);
+
+  const reviewSrc = await fs.readFile(
+    path.join(process.cwd(), 'src', 'client', 'components', 'FlashcardReview.tsx'),
+    'utf8'
+  );
+  assert.match(reviewSrc, /loadError/);
+  assert.match(reviewSrc, /复习队列加载失败/);
+  assert.match(reviewSrc, /重新加载/);
 });

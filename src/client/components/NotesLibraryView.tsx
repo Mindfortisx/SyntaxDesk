@@ -22,6 +22,7 @@ import { useMarkdownSplitSync } from '../hooks/useMarkdownSplitSync.js';
 import {
   extractMarkdownExcerpt,
   renderSafeMarkdownWithLines,
+  shouldPreserveDirtyNoteDraft,
 } from '../utils/markdown.js';
 
 interface NotesLibraryViewProps {
@@ -78,6 +79,7 @@ export function NotesLibraryView({
   const saveTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
   const draftRef = useRef<DraftSnapshot | null>(null);
+  const fetchSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -224,27 +226,34 @@ export function NotesLibraryView({
 
   const fetchNotes = useCallback(
     async (preferredId?: string | null) => {
+      const seq = ++fetchSeqRef.current;
       setLoading(true);
       try {
+        // 搜索防抖（200ms）或切换分类前先把未落库的草稿保存完，防止刷新列表覆盖编辑内容
+        await flushPendingSave();
         const { notes: fetched } = await api.listNotes({
           scope,
           q: debouncedQuery || undefined,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || fetchSeqRef.current !== seq) return;
         setNotes(fetched);
 
         setSelectedId((prevId) => {
           const targetId = preferredId !== undefined ? preferredId : prevId;
           const hit = targetId ? fetched.find((n) => n.id === targetId) : undefined;
           const chosen = hit ?? fetched[0] ?? null;
-          loadDraftIntoState(chosen);
+          if (!shouldPreserveDirtyNoteDraft(draftRef.current, chosen?.id ?? null)) {
+            loadDraftIntoState(chosen);
+          }
           return chosen?.id ?? null;
         });
       } finally {
-        if (mountedRef.current) setLoading(false);
+        if (mountedRef.current && fetchSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
-    [scope, debouncedQuery, loadDraftIntoState]
+    [scope, debouncedQuery, flushPendingSave, loadDraftIntoState]
   );
 
   useEffect(() => {

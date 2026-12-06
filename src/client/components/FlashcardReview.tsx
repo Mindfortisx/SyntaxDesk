@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   ExternalLink,
   Eye,
@@ -65,7 +66,9 @@ export function FlashcardReview({
   const [flipped, setFlipped] = useState(false);
   const [showContextHint, setShowContextHint] = useState(true);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [sessionReviewed, setSessionReviewed] = useState(0);
 
   const speech = useSpeech({ settings });
@@ -73,6 +76,8 @@ export function FlashcardReview({
   /** 加载待复习卡片队列并重置当前轮次索引。 */
   const loadQueue = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
+    setSubmitError(null);
     try {
       const res = await api.getDueReviews({
         mode: queueMode,
@@ -83,6 +88,9 @@ export function FlashcardReview({
       setIndex(0);
       setFlipped(false);
       setSessionReviewed(0);
+    } catch (err) {
+      setQueue([]);
+      setLoadError(err instanceof Error ? err.message : '复习队列加载失败，请稍后重试。');
     } finally {
       setLoading(false);
     }
@@ -103,6 +111,7 @@ export function FlashcardReview({
     async (rating: ReviewRating) => {
       if (!currentCard || submitting) return;
       setSubmitting(true);
+      setSubmitError(null);
       try {
         const res = await api.submitReview(currentCard.id, rating);
         setSessionReviewed((c) => c + 1);
@@ -114,6 +123,8 @@ export function FlashcardReview({
         }
         setIndex((i) => i + 1);
         setFlipped(false);
+      } catch (err) {
+        setSubmitError(err instanceof Error ? err.message : '提交复习结果失败，请重试。');
       } finally {
         setSubmitting(false);
       }
@@ -215,6 +226,20 @@ export function FlashcardReview({
         <div className="flex flex-col items-center justify-center rounded-2xl border border-stone-200 bg-white py-20 text-xs text-stone-500">
           <Loader2 className="mb-2 h-6 w-6 animate-spin text-amber-600" />
           正在准备今日记忆队列...
+        </div>
+      ) : loadError ? (
+        <div className="rounded-2xl border border-rose-200 bg-rose-50/70 p-10 text-center shadow-2xs">
+          <AlertCircle className="mx-auto mb-3 h-10 w-10 text-rose-600" />
+          <h3 className="text-base font-bold text-stone-900">复习队列加载失败</h3>
+          <p className="mt-1.5 text-xs text-rose-700">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void loadQueue()}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-stone-900 px-4 py-2 text-xs font-medium text-white hover:bg-stone-800"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            重新加载
+          </button>
         </div>
       ) : !currentCard ? (
         <div className="rounded-2xl border border-stone-200 bg-white p-12 text-center shadow-2xs">
@@ -354,6 +379,11 @@ export function FlashcardReview({
 
                 {/* SM-2 Rating Buttons */}
                 <div className="pt-2">
+                  {submitError && (
+                    <div className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-center text-xs text-rose-700">
+                      {submitError}
+                    </div>
+                  )}
                   <div className="mb-2 text-center text-[11px] text-stone-500">
                     回忆准确度自评（键盘快捷键 1 / 2 / 3 / 4）
                   </div>

@@ -342,3 +342,11 @@ export function extractMarkdownExcerpt(md: string, maxLen = 90): string {
   if (!plain) return '暂无内容';
   return plain.length > maxLen ? `${plain.slice(0, maxLen)}...` : plain;
 }
+
+/** 判断笔记列表刷新时是否应保留当前未保存草稿，避免搜索防抖先返回覆盖修改。 */
+export function shouldPreserveDirtyNoteDraft(
+  currentDraft: { id: string; dirty: boolean } | null,
+  nextNoteId: string | null
+): boolean {
+  return Boolean(currentDraft && currentDraft.dirty && nextNoteId && currentDraft.id === nextNoteId);
+}

@@ -39,6 +39,7 @@ import {
   getNoteById,
   getReadingSession,
   getSettings,
+  hasPlaintextSecretsInDb,
   insertDocument,
   listBookmarks,
   listDocuments,
@@ -74,6 +75,7 @@ import {
   testLLMConnection,
 } from './services/llm.js';
 import {
+  createDailyAutoBackupScheduler,
   ensureDailyAutoBackup,
   exportBackup,
   importBackup,
@@ -134,6 +136,9 @@ const STATIC_MIME_TYPES: Record<string, string> = {
 };
 
 /** 创建并配置 SyntaxDesk 的 Hono 后端应用实例，可选挂载生产前端静态资源目录。 */
+const appCleanupHandlers = new WeakMap<Hono, () => void>();
+
+/** 构建完整的 SyntaxDesk Hono 应用实例（包含业务 API、安全校验及桌面端静态资源托管）。 */
 export function createApp(
   customDb?: DatabaseSync,
   options?: {
@@ -160,17 +165,21 @@ export function createApp(
   const resolveActiveDbPath = () => options?.dbPath ?? getDefaultDbPath();
 
   seedCoreWordsIfEmpty(db);
-  if (!customDb && !options?.skipAutoBackup) {
-    setTimeout(() => {
-      try {
-        ensureDailyAutoBackup(db, resolveActiveDataDir(), 7);
-      } catch {
-        // 自动快照失败不阻塞主服务启动
-      }
-    }, 1200).unref();
+  const backupScheduler =
+    !customDb && !options?.skipAutoBackup
+      ? createDailyAutoBackupScheduler({
+          runBackup: (now) => {
+            ensureDailyAutoBackup(db, resolveActiveDataDir(), 7, now);
+          },
+        })
+      : null;
+  backupScheduler?.start();
+  if (backupScheduler) {
+    appCleanupHandlers.set(app, () => backupScheduler.stop());
   }
 
   app.use('/api/*', async (c, next) => {
+    backupScheduler?.scheduleCheckOnActivity();
     const origin = c.req.header('Origin');
     const isAllowed = Boolean(origin && ALLOWED_CORS_ORIGIN_RE.test(origin));
     if (isAllowed && origin) {
@@ -519,7 +528,10 @@ export function createApp(
       if (!body.text?.trim()) {
         return c.json({ error: '缺少待翻译文本' }, 400);
       }
-      const result = await quickTranslateEnToZh(db, body.text);
+      const settings = getSettings(db);
+      const result = await quickTranslateEnToZh(db, body.text, {
+        allowOnline: settings.quickTranslateMode === 'online_free',
+      });
       return c.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : '免费翻译失败';
@@ -885,9 +897,14 @@ export function createApp(
   });
 
   app.put('/api/settings', async (c) => {
-    const body = (await c.req.json()) as Partial<AppSettings>;
-    const updated = saveSettings(db, body);
-    return c.json({ settings: updated });
+    try {
+      const body = (await c.req.json()) as Partial<AppSettings>;
+      const updated = saveSettings(db, body);
+      return c.json({ settings: updated });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '保存设置失败';
+      return c.json({ error: message }, 400);
+    }
   });
 
   app.post('/api/settings/test-llm', async (c) => {
@@ -929,7 +946,7 @@ export function createApp(
       canSwitchDir: Boolean(getStorageConfigPath()),
       autoBackupDir: path.join(dataDir, 'backups', 'auto'),
       autoBackups: listAutoBackups(dataDir),
-      secretStorage: getSecretStorageStatus(),
+      secretStorage: getSecretStorageStatus(hasPlaintextSecretsInDb(db)),
     });
   });
 
@@ -1267,7 +1284,15 @@ export async function startServer(options?: {
 
   const url = `http://${host}:${bound.port}`;
   console.log(`[SyntaxDesk API] listening on ${url}`);
-  return { port: bound.port, host, url, close: bound.close };
+  return {
+    port: bound.port,
+    host,
+    url,
+    close: async () => {
+      appCleanupHandlers.get(app)?.();
+      await bound.close();
+    },
+  };
 }
 
 const isEntrypoint =

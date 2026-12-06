@@ -206,7 +206,10 @@ export function ReaderView({
   });
 
   const speech = useSpeech({ settings });
-  const quickTranslation = useQuickTranslation(selection?.text || activeSentence?.text || null);
+  const quickTranslation = useQuickTranslation(
+    selection?.text || activeSentence?.text || null,
+    settings.quickTranslateMode ?? 'local_only'
+  );
   const glossaryHints = useMemo(
     () => extractGlossaryHintsForText(words, quickTranslation?.sourceText),
     [words, quickTranslation?.sourceText]
@@ -1263,6 +1266,8 @@ export function ReaderView({
             onStopSpeech={speech.stop}
             onSpeakSentence={(s) => speech.speakSentences([s], 0)}
             quickTranslation={quickTranslation}
+            quickTranslateMode={settings.quickTranslateMode ?? 'local_only'}
+            onToggleQuickTranslateMode={(next) => onUpdateSettings({ quickTranslateMode: next })}
             glossaryHints={glossaryHints}
             onQuoteQuickTranslation={handleQuoteQuickTranslation}
             onSaveGrammarToNote={handleSaveGrammarToNote}

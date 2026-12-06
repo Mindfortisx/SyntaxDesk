@@ -11,11 +11,13 @@ export const SECRET_SETTING_FIELDS = ['openaiApiKey', 'geminiApiKey', 'cloudTtsA
 
 let activeCipher: SecretCipher | null = null;
 let lastKeyDecryptFailed = false;
+let lastKeyEncryptFailed = false;
 
 /** 注入系统级密钥加解密器（桌面端由 Electron 主进程接入 safeStorage）。 */
 export function registerSecretCipher(cipher: SecretCipher | null): void {
   activeCipher = cipher;
   lastKeyDecryptFailed = false;
+  lastKeyEncryptFailed = false;
 }
 
 /** 检查密钥字符串是否已经采用安全密文前缀封装。 */
@@ -23,22 +25,37 @@ export function isEncryptedSecretValue(val: unknown): val is string {
   return typeof val === 'string' && val.startsWith(SECRET_PREFIX);
 }
 
-/** 返回当前密钥安全存储状态，以及是否发生过跨机解密失败。 */
-export function getSecretStorageStatus(): SecretStorageStatus {
+/** 检查原始配置对象中是否存在非空且未带安全密文前缀的明文密钥。 */
+export function hasRawPlaintextSecrets(rawSettings: Partial<AppSettings> | null | undefined): boolean {
+  if (!rawSettings || typeof rawSettings !== 'object') return false;
+  for (const field of SECRET_SETTING_FIELDS) {
+    const val = (rawSettings[field] ?? '').trim();
+    if (val && !isEncryptedSecretValue(val)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 返回当前密钥安全存储状态，以及是否发生过加解密失败或存在未加密明文。 */
+export function getSecretStorageStatus(hasPlaintextSecrets = false): SecretStorageStatus {
   const available = Boolean(activeCipher && activeCipher.isAvailable());
   return {
     available,
     backend: available ? 'safe_storage' : 'plain_permission_only',
     keyDecryptFailed: lastKeyDecryptFailed,
+    keyEncryptFailed: lastKeyEncryptFailed,
+    hasPlaintextSecrets,
   };
 }
 
-/** 清除跨机密钥解密失败状态标记（用户在设置中保存新密钥后重置）。 */
+/** 清除加解密失败状态标记（用户在设置中重新保存密钥成功后重置）。 */
 export function clearKeyDecryptFailureFlag(): void {
   lastKeyDecryptFailed = false;
+  lastKeyEncryptFailed = false;
 }
 
-/** 落盘前将配置中的敏感 API Key 字段按系统钥匙串能力加密存储。 */
+/** 落盘前将配置中的敏感 API Key 字段按系统钥匙串能力加密存储；钥匙串加密异常时直接报错阻断明文落盘。 */
 export function encryptSettingSecrets(settings: AppSettings): AppSettings {
   const copy: AppSettings = { ...settings };
   const canEncrypt = Boolean(activeCipher && activeCipher.isAvailable());
@@ -56,10 +73,12 @@ export function encryptSettingSecrets(settings: AppSettings): AppSettings {
         const b64 = activeCipher.encrypt(raw);
         copy[field] = `${SECRET_PREFIX}${b64}`;
       } catch {
-        copy[field] = raw;
+        lastKeyEncryptFailed = true;
+        throw new Error('系统钥匙串加密 API Key 失败，已中止保存以防明文落盘，请检查钥匙串权限后重试。');
       }
     }
   }
+  lastKeyEncryptFailed = false;
   return copy;
 }
 

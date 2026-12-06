@@ -1,4 +1,4 @@
-import type { HTMLAttributes, ReactNode, RefObject } from 'react';
+import { useEffect, useRef, type HTMLAttributes, type ReactNode, type RefObject } from 'react';
 import { PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import {
   MIN_PANE_WIDTH,
@@ -57,6 +57,19 @@ export function WorkbenchStage({
   renderNotes,
 }: WorkbenchStageProps) {
   const leftSet = new Set(sideGroups.leftPanes);
+  const sidePaneRefs = useRef<Partial<Record<SidePaneId, HTMLDivElement | null>>>({});
+
+  // 侧栏收起后，若当前键盘焦点仍停留在不可见侧栏内部，主动移出焦点防止 Tab 迷失
+  useEffect(() => {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return;
+    for (const id of ['vocab', 'grammar', 'notes'] as const) {
+      if (widths[id] <= 0 && sidePaneRefs.current[id]?.contains(active)) {
+        active.blur();
+        break;
+      }
+    }
+  }, [widths]);
 
   /** 生成辅助面板顶部拖拽把手所需事件属性。 */
   const makeDragHandleProps = (paneId: SidePaneId): HTMLAttributes<HTMLElement> => ({
@@ -109,12 +122,19 @@ export function WorkbenchStage({
     return (
       <div
         key={paneId}
+        ref={(el) => {
+          sidePaneRefs.current[paneId] = el;
+        }}
         {...makeDropZoneProps(paneId)}
+        inert={isHidden}
+        aria-hidden={isHidden}
         style={{
           width,
           order: orderIdx * 2,
         }}
         className={`relative h-full shrink-0 overflow-hidden ${
+          isHidden ? 'pointer-events-none invisible' : ''
+        } ${
           isResizing ? '' : 'transition-[width] duration-200 ease-out'
         }`}
       >

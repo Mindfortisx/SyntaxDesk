@@ -14,6 +14,8 @@ export type AnalysisMode =
 
 export type EngineMode = 'hybrid_saving' | 'cloud_hq';
 
+export type QuickTranslateMode = 'local_only' | 'online_free';
+
 export type LLMProvider = 'openai_compat' | 'gemini';
 
 export type OcrMode = 'mac_vision' | 'cloud_vlm';
@@ -213,6 +215,7 @@ export interface AppSettings {
   geminiApiKey: string;
   geminiModel: string;
   defaultVocabFilter: VocabFilterLevel;
+  quickTranslateMode?: QuickTranslateMode;
   speechRate: number;
   speechVoice: string;
   ocrMode: OcrMode;
@@ -269,6 +272,8 @@ export interface SecretStorageStatus {
   available: boolean;
   backend: 'safe_storage' | 'plain_permission_only';
   keyDecryptFailed: boolean;
+  keyEncryptFailed: boolean;
+  hasPlaintextSecrets: boolean;
 }
 
 export interface StorageInfo {

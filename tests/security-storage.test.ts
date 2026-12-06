@@ -19,6 +19,7 @@ import {
 } from '../src/server/db.js';
 import { resolveStaticAssetPath, validateDataDirPath } from '../src/server/paths.js';
 import {
+  createDailyAutoBackupScheduler,
   decryptBackupBuffer,
   ensureDailyAutoBackup,
   exportBackup,
@@ -36,6 +37,7 @@ import {
   getSecretStorageStatus,
   registerSecretCipher,
 } from '../src/server/services/secretStore.js';
+import type { SecretStorageStatus } from '../src/shared/types.js';
 
 /** 为单项测试创建独立临时目录并在测试结束时自动彻底清理。 */
 function makeTempDir(prefix: string): { dir: string; cleanup: () => void } {
@@ -522,6 +524,166 @@ test('5 类本地安全攻防校验：路径穿越、恶意备份投毒、权限
       assert.equal(urlRes.status, 400);
     }
   } finally {
+    db.close();
+    cleanup();
+  }
+});
+
+test('备份恢复写盘失败时自动完整回滚，原数据库文件与数据零丢失', () => {
+  const { dir: srcDir, cleanup: cleanSrc } = makeTempDir('sd-bak-src-');
+  const { dir: dstDir, cleanup: cleanDst } = makeTempDir('sd-bak-dst-');
+  let dstDb: DatabaseSync | null = null;
+  const srcDb = createDatabase(path.join(srcDir, 'source.db'));
+
+  try {
+    const exported = exportBackup(srcDb, { encrypted: false });
+    const dstDbPath = path.join(dstDir, 'syntaxdesk.db');
+    dstDb = createDatabase(dstDbPath);
+    insertDocument(dstDb, {
+      title: 'Live Database Crucial Paper',
+      sourceType: 'text',
+      blocks: [
+        {
+          id: 'b1',
+          type: 'p',
+          text: 'Do not lose this live record on failed restore.',
+          sentences: [
+            { id: 'b1-s1', blockId: 'b1', text: 'Do not lose this live record on failed restore.' },
+          ],
+        },
+      ],
+    });
+
+    assert.throws(() => {
+      importBackup({
+        currentDb: dstDb,
+        dbPath: dstDbPath,
+        dataDir: dstDir,
+        inputBuffer: exported.buffer,
+        onBeforeReplace: () => {
+          dstDb?.close();
+          dstDb = null;
+        },
+        replaceFile: () => {
+          throw new Error('simulated disk write failure');
+        },
+      });
+    }, /simulated disk write failure/);
+
+    assert.equal(fs.existsSync(dstDbPath), true, '恢复失败后原数据库文件必须完整回滚保留');
+    const reopened = createDatabase(dstDbPath);
+    try {
+      assert.ok(
+        listDocuments(reopened).some((d) => d.title === 'Live Database Crucial Paper'),
+        '原库文档记录必须完整保留'
+      );
+    } finally {
+      reopened.close();
+    }
+
+    const leftovers = fs
+      .readdirSync(dstDir)
+      .filter((name) => name.startsWith('.syntaxdesk-import-') || name.startsWith('.syntaxdesk-live-bak-'));
+    assert.equal(leftovers.length, 0, '回滚与暂存清理后不应遗留临时文件');
+  } finally {
+    srcDb.close();
+    dstDb?.close();
+    cleanSrc();
+    cleanDst();
+  }
+});
+
+test('系统钥匙串加密失败时拒绝明文落盘，并在存在明文时如实通过状态接口预警', async () => {
+  const { dir, cleanup } = makeTempDir('sd-secret-fail-');
+  const dbPath = path.join(dir, 'syntaxdesk.db');
+  const db = createDatabase(dbPath);
+
+  try {
+    const app = createApp(db, { dataDir: dir, dbPath, skipAutoBackup: true });
+
+    // 1) 模拟系统钥匙串声明可用但 encrypt 抛错：必须拦截保存且不得写入明文
+    registerSecretCipher({
+      isAvailable: () => true,
+      encrypt: () => {
+        throw new Error('keychain locked');
+      },
+      decrypt: (b64) => Buffer.from(b64, 'base64').toString('utf8'),
+    });
+
+    const failSave = await app.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ openaiApiKey: 'sk-should-not-write-plaintext' }),
+    });
+    assert.equal(failSave.status, 400);
+    const failJson = (await failSave.json()) as { error: string };
+    assert.match(failJson.error, /加密 API Key 失败/);
+
+    const rawRowAfterFail = db
+      .prepare('SELECT value_json FROM settings WHERE key = ?')
+      .get('app_settings') as { value_json: string } | undefined;
+    assert.equal(rawRowAfterFail?.value_json.includes('sk-should-not-write-plaintext') ?? false, false);
+
+    const infoAfterFail = (await (await app.request('/api/storage/info')).json()) as {
+      secretStorage: SecretStorageStatus;
+    };
+    assert.equal(infoAfterFail.secretStorage.keyEncryptFailed, true);
+
+    // 2) 模拟库内存在未加密明文且钥匙串加密异常，状态接口必须如实返回 hasPlaintextSecrets: true
+    registerSecretCipher(null);
+    saveSettings(db, { openaiApiKey: 'sk-legacy-plaintext-key' });
+    registerSecretCipher({
+      isAvailable: () => true,
+      encrypt: () => {
+        throw new Error('keychain locked');
+      },
+      decrypt: (b64) => Buffer.from(b64, 'base64').toString('utf8'),
+    });
+
+    const infoWithPlaintext = (await (await app.request('/api/storage/info')).json()) as {
+      secretStorage: SecretStorageStatus;
+    };
+    assert.equal(infoWithPlaintext.secretStorage.available, true);
+    assert.equal(infoWithPlaintext.secretStorage.hasPlaintextSecrets, true);
+  } finally {
+    registerSecretCipher(null);
+    db.close();
+    cleanup();
+  }
+});
+
+test('跨天自动快照调度器：长驻进程跨越零点唤醒后自动补齐次日快照', async () => {
+  const { dir, cleanup } = makeTempDir('sd-overnight-');
+  const db = createDatabase(path.join(dir, 'syntaxdesk.db'));
+  let mockNow = new Date(2026, 11, 4, 23, 50, 0);
+  const backupCalls: string[] = [];
+
+  const scheduler = createDailyAutoBackupScheduler({
+    getNow: () => mockNow,
+    runBackup: (now) => {
+      const created = ensureDailyAutoBackup(db, dir, 7, now);
+      if (created) backupCalls.push(created.fileName);
+    },
+  });
+
+  try {
+    // 第 1 天首次检查生成 2026-12-04 快照，同日重复触发不重复执行 IO
+    assert.equal(scheduler.checkNow(), true);
+    assert.equal(scheduler.checkNow(), false);
+    assert.deepEqual(backupCalls, ['auto-2026-12-04.db']);
+
+    // 模拟 Mac 合盖过夜次日早晨 08:15 唤醒后收到任意请求
+    mockNow = new Date(2026, 11, 5, 8, 15, 0);
+    scheduler.scheduleCheckOnActivity();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.deepEqual(backupCalls, ['auto-2026-12-04.db', 'auto-2026-12-05.db']);
+    const list = listAutoBackups(dir);
+    assert.equal(list.length, 2);
+    assert.equal(list[0].fileName, 'auto-2026-12-05.db');
+    assert.equal(list[1].fileName, 'auto-2026-12-04.db');
+  } finally {
+    scheduler.stop();
     db.close();
     cleanup();
   }

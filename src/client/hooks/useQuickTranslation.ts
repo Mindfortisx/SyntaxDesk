@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { QuickTranslateMode } from '../../shared/types.js';
 import { api } from '../api.js';
 
 export interface QuickTranslationState {
@@ -10,8 +11,11 @@ export interface QuickTranslationState {
   error: string | null;
 }
 
-/** 选中文本即时免 AI 翻译 Hook（带防抖与竞态保护）。 */
-export function useQuickTranslation(text: string | null | undefined) {
+/** 选中文本即时速览/翻译 Hook（支持仅本地词典与允许联网翻译切换，带防抖与竞态保护）。 */
+export function useQuickTranslation(
+  text: string | null | undefined,
+  quickTranslateMode: QuickTranslateMode = 'local_only'
+) {
   const [state, setState] = useState<QuickTranslationState | null>(null);
   const reqIdRef = useRef(0);
 
@@ -61,7 +65,7 @@ export function useQuickTranslation(text: string | null | undefined) {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [text]);
+  }, [text, quickTranslateMode]);
 
   return state;
 }

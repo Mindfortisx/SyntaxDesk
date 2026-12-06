@@ -107,8 +107,8 @@ async function translateViaGoogleGtx(chunks: string[]): Promise<string> {
   return out.join(' ');
 }
 
-/** 当外部免费翻译接口均不可用时，使用本地 ECDICT 词典拼装重点词汇速览兜底。 */
-function buildLocalDictFallback(db: DatabaseSync, text: string): string {
+/** 当未开启联网或外部免费翻译接口不可用时，使用本地 ECDICT 词典拼装重点词汇速览兜底。 */
+function buildLocalDictFallback(db: DatabaseSync, text: string, localOnly = false): string {
   const words = extractLocalVocab(
     db,
     [{ id: 'qt-local', blockId: 'qt', text }],
@@ -116,19 +116,22 @@ function buildLocalDictFallback(db: DatabaseSync, text: string): string {
     true
   );
   if (words.length === 0) {
-    return '当前离线或免费翻译接口暂不可用，请点击「AI 语法精析」或稍后重试。';
+    return localOnly
+      ? '当前处于「仅本地离线」模式，不会向第三方翻译接口发送原文；如需整句中文可点上方「开启联网翻译」或使用 AI 语法精析。'
+      : '当前离线或免费翻译接口暂不可用，请点击「AI 语法精析」或稍后重试。';
   }
   const glosses = words.slice(0, 8).map((w) => {
     const firstLine = (w.translation || '').split('\n')[0].trim();
     return `${w.word}: ${firstLine}`;
   });
-  return `（离线词典速览）${glosses.join('；')}`;
+  return `${localOnly ? '（本地词典速览）' : '（离线词典速览）'}${glosses.join('；')}`;
 }
 
-/** 执行免 AI 英译中即时翻译（优先命中缓存，再依次尝试 MyMemory -> Google gtx -> 本地词典兜底）。 */
+/** 执行选中英译中速览：默认仅查本地缓存与离线词典；仅当显式开启联网模式时才请求第三方公共翻译接口。 */
 export async function quickTranslateEnToZh(
   db: DatabaseSync,
-  rawText: string
+  rawText: string,
+  options?: { allowOnline?: boolean }
 ): Promise<{ translation: string; engine: string; cached: boolean }> {
   const normalized = rawText.replace(/\s+/g, ' ').trim();
   if (!normalized) {
@@ -159,6 +162,14 @@ export async function quickTranslateEnToZh(
     }
   }
 
+  if (!options?.allowOnline) {
+    return {
+      translation: buildLocalDictFallback(db, clipped, true),
+      engine: 'local_dict',
+      cached: false,
+    };
+  }
+
   const chunks = splitIntoChunks(clipped);
   let translation = '';
   let engine = '';
@@ -172,7 +183,7 @@ export async function quickTranslateEnToZh(
       engine = 'Google Translate';
     } catch {
       return {
-        translation: buildLocalDictFallback(db, clipped),
+        translation: buildLocalDictFallback(db, clipped, false),
         engine: 'local_dict',
         cached: false,
       };

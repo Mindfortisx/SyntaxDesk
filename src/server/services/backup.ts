@@ -272,6 +272,7 @@ export function importBackup(options: {
   inputFilePath?: string;
   passphrase?: string;
   onBeforeReplace?: () => void;
+  replaceFile?: (src: string, dest: string) => void;
 }): BackupImportResult {
   let payload: Buffer;
   if (options.inputBuffer) {
@@ -291,6 +292,10 @@ export function importBackup(options: {
     : payload;
 
   const tmpCandidate = path.join(os.tmpdir(), `syntaxdesk-import-${crypto.randomUUID()}.db`);
+  const targetDir = path.dirname(options.dbPath);
+  const stagedPath = path.join(targetDir, `.syntaxdesk-import-${crypto.randomUUID()}.db`);
+  const liveBackupPath = path.join(targetDir, `.syntaxdesk-live-bak-${crypto.randomUUID()}.db`);
+
   try {
     fs.writeFileSync(tmpCandidate, rawDbBuf, { mode: 0o600 });
     validateSqliteIntegrity(tmpCandidate);
@@ -308,11 +313,41 @@ export function importBackup(options: {
       ensureSecureFile(rollbackPath);
     }
 
+    // 先在关闭现库前把新库写入同目录暂存文件，确保目标磁盘可写且避免跨盘重命名失败
+    ensureSecureDir(targetDir);
+    fs.copyFileSync(tmpCandidate, stagedPath);
+    ensureSecureFile(stagedPath);
+
     options.onBeforeReplace?.();
-    ensureSecureDir(path.dirname(options.dbPath));
-    removeDbWithSidecars(options.dbPath);
-    fs.copyFileSync(tmpCandidate, options.dbPath);
-    ensureSecureFile(options.dbPath);
+
+    // 先将原库及其 WAL/SHM 移至同目录临时保留位而非直接删除，替换失败时可完整无损恢复
+    const movedSuffixes: string[] = [];
+    for (const suffix of ['', '-wal', '-shm']) {
+      const originFile = `${options.dbPath}${suffix}`;
+      if (fs.existsSync(originFile)) {
+        fs.renameSync(originFile, `${liveBackupPath}${suffix}`);
+        movedSuffixes.push(suffix);
+      }
+    }
+
+    const doReplace = options.replaceFile ?? ((src: string, dest: string) => fs.renameSync(src, dest));
+    try {
+      doReplace(stagedPath, options.dbPath);
+      ensureSecureFile(options.dbPath);
+      cleanupSidecarsOnly(options.dbPath);
+    } catch (replaceErr) {
+      // 替换阶段失败：清理半成品目标文件，并按逆序将原库完整迁回原位
+      removeDbWithSidecars(options.dbPath);
+      for (const suffix of movedSuffixes) {
+        const bakFile = `${liveBackupPath}${suffix}`;
+        if (fs.existsSync(bakFile)) {
+          fs.renameSync(bakFile, `${options.dbPath}${suffix}`);
+        }
+      }
+      throw replaceErr;
+    }
+
+    removeDbWithSidecars(liveBackupPath);
 
     return {
       ok: true,
@@ -322,6 +357,7 @@ export function importBackup(options: {
     };
   } finally {
     removeDbWithSidecars(tmpCandidate);
+    removeDbWithSidecars(stagedPath);
   }
 }
 
@@ -537,5 +573,102 @@ export function switchStorageDirectory(
       options.mode === 'migrate'
         ? `已将当前数据库完整迁移至「${resolvedTarget}」（原目录文件已保留），重启应用后生效。`
         : `已将数据库目录指向「${resolvedTarget}」，重启应用后生效。`,
+  };
+}
+
+export interface DailyAutoBackupScheduler {
+  start: () => void;
+  stop: () => void;
+  checkNow: (nowOverride?: Date) => boolean;
+  scheduleCheckOnActivity: () => void;
+}
+
+/** 创建幂等跨天自动快照调度器：适配 Mac 合盖跨夜场景，通过定期轮询与请求唤醒确保次日及时补齐快照。 */
+export function createDailyAutoBackupScheduler(options: {
+  runBackup: (now: Date) => void;
+  getNow?: () => Date;
+  intervalMs?: number;
+  initialDelayMs?: number;
+}): DailyAutoBackupScheduler {
+  const getNow = options.getNow ?? (() => new Date());
+  const intervalMs = options.intervalMs ?? 30 * 60 * 1000;
+  const initialDelayMs = options.initialDelayMs ?? 1200;
+
+  let lastBackedUpDay = '';
+  let inFlight = false;
+  let initialTimer: ReturnType<typeof setTimeout> | null = null;
+  let intervalTimer: ReturnType<typeof setInterval> | null = null;
+  let activityTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** 立即核对当天日期并在未备份时同步执行一次快照，同日多次调用直接跳过。 */
+  const checkNow = (nowOverride?: Date): boolean => {
+    const now = nowOverride ?? getNow();
+    const today = formatLocalDay(now);
+    if (inFlight || lastBackedUpDay === today) {
+      return false;
+    }
+    inFlight = true;
+    try {
+      options.runBackup(now);
+      lastBackedUpDay = today;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  /** 在收到业务请求且日期已跨越至新一天时，异步触发当天首次快照检查。 */
+  const scheduleCheckOnActivity = () => {
+    const today = formatLocalDay(getNow());
+    if (inFlight || lastBackedUpDay === today || activityTimer) {
+      return;
+    }
+    activityTimer = setTimeout(() => {
+      activityTimer = null;
+      checkNow();
+    }, 0);
+    activityTimer.unref?.();
+  };
+
+  /** 启动延迟首检与后台低频定时检查（均 unref 避免阻塞进程正常退出）。 */
+  const start = () => {
+    if (!initialTimer) {
+      initialTimer = setTimeout(() => {
+        initialTimer = null;
+        checkNow();
+      }, initialDelayMs);
+      initialTimer.unref?.();
+    }
+    if (!intervalTimer) {
+      intervalTimer = setInterval(() => {
+        checkNow();
+      }, intervalMs);
+      intervalTimer.unref?.();
+    }
+  };
+
+  /** 停止全部待决定时器，释放后台调度句柄。 */
+  const stop = () => {
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
+    }
+    if (intervalTimer) {
+      clearInterval(intervalTimer);
+      intervalTimer = null;
+    }
+    if (activityTimer) {
+      clearTimeout(activityTimer);
+      activityTimer = null;
+    }
+  };
+
+  return {
+    start,
+    stop,
+    checkNow,
+    scheduleCheckOnActivity,
   };
 }

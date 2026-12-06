@@ -33,6 +33,7 @@ import {
   clearKeyDecryptFailureFlag,
   decryptSettingSecrets,
   encryptSettingSecrets,
+  hasRawPlaintextSecrets,
 } from './services/secretStore.js';
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -45,6 +46,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
   geminiModel: 'gemini-2.5-flash',
   defaultVocabFilter: 'hide_basic',
+  quickTranslateMode: 'local_only',
   speechRate: 1.0,
   speechVoice: '',
   ocrMode: process.platform === 'darwin' ? 'mac_vision' : 'cloud_vlm',
@@ -282,16 +284,34 @@ export function getSettings(db: DatabaseSync): AppSettings {
     }
 
     if (needsReencrypt) {
-      const encrypted = encryptSettingSecrets(decrypted);
-      db.prepare(
-        `INSERT INTO settings (key, value_json) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
-      ).run('app_settings', JSON.stringify(encrypted));
+      try {
+        const encrypted = encryptSettingSecrets(decrypted);
+        db.prepare(
+          `INSERT INTO settings (key, value_json) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`
+        ).run('app_settings', JSON.stringify(encrypted));
+      } catch {
+        // 补加密失败时不阻断读取，并保留明文标记由存储安全接口如实上报
+      }
     }
 
     return decrypted;
   } catch {
     return { ...DEFAULT_SETTINGS };
+  }
+}
+
+/** 检查数据库中实际存储的设置 JSON 是否包含未经钥匙串加密的明文密钥。 */
+export function hasPlaintextSecretsInDb(db: DatabaseSync): boolean {
+  const row = db
+    .prepare('SELECT value_json FROM settings WHERE key = ?')
+    .get('app_settings') as { value_json: string } | undefined;
+  if (!row) return false;
+  try {
+    const parsed = JSON.parse(row.value_json) as Partial<AppSettings>;
+    return hasRawPlaintextSecrets(parsed);
+  } catch {
+    return false;
   }
 }
 

@@ -38,6 +38,7 @@ import type {
   EngineMode,
   HybridTtsEngine,
   LLMProvider,
+  QuickTranslateMode,
   MasteredWordItem,
   OcrMode,
   StorageInfo,
@@ -165,6 +166,7 @@ export function SettingsView({
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [ollamaLoading, setOllamaLoading] = useState(false);
   const [ollamaNotice, setOllamaNotice] = useState<string | null>(null);
+  const [presetKeyClearedNotice, setPresetKeyClearedNotice] = useState<string | null>(null);
   const [dictLoading, setDictLoading] = useState(false);
   const [dictMsg, setDictMsg] = useState<string | null>(null);
   const [mastered, setMastered] = useState<MasteredWordItem[]>([]);
@@ -357,6 +359,7 @@ export function SettingsView({
       setSaveError(err instanceof Error ? err.message : '保存设置失败');
     } finally {
       setSaving(false);
+      loadStorageInfo();
     }
   };
 
@@ -403,12 +406,22 @@ export function SettingsView({
     loadMastered();
   };
 
-  /** 一键应用常用大模型预设并针对 Ollama 自动探测本机已安装模型。 */
+  /** 一键应用常用大模型预设，跨服务商切换时清空原密钥，并针对 Ollama 自动探测本机模型。 */
   const handleApplyPreset = async (preset: LlmPreset) => {
+    const hadKey = Boolean(form.openaiApiKey.trim());
     const next = applyLlmPresetToForm(form, preset);
     setForm(next);
     setTestResult(null);
     setOllamaNotice(null);
+    if (hadKey && !next.openaiApiKey) {
+      setPresetKeyClearedNotice(
+        preset.isOllama
+          ? '已切换至本机 Ollama，并自动清空原云端 API Key。'
+          : `已切换至「${preset.label}」，为防旧密钥外发到新地址已自动清空 API Key，请重新填写。`
+      );
+    } else {
+      setPresetKeyClearedNotice(null);
+    }
     if (preset.isOllama) {
       await handleDetectOllama(next.openaiBaseUrl, next);
     }
@@ -638,6 +651,63 @@ export function SettingsView({
                 <p className="mt-2 text-xs leading-relaxed text-stone-600">{m.detail}</p>
               </label>
             ))}
+          </div>
+
+          <div className="mt-5 border-t border-stone-100 pt-4">
+            <h4 className="mb-1 text-xs font-semibold text-stone-800">
+              选中即时翻译网络策略（隐私控制）
+            </h4>
+            <p className="mb-2.5 text-[11px] text-stone-500">
+              控制点击或划选正文时右侧快捷卡片的行为；若阅读公司内部或保密文档，建议保持「仅本地阅读」。
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(
+                [
+                  {
+                    id: 'local_only' as QuickTranslateMode,
+                    title: '仅本地阅读（默认）',
+                    badge: '零原文外发',
+                    detail:
+                      '点句或划词仅查询本机词典和已保存缓存，绝不把原文发送给第三方免费翻译服务。',
+                  },
+                  {
+                    id: 'online_free' as QuickTranslateMode,
+                    title: '允许联网免费翻译',
+                    badge: '公共接口',
+                    detail:
+                      '未命中本地缓存时，将选中英文发送给 MyMemory / Google 免费翻译接口获取整句中文。',
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = (form.quickTranslateMode ?? 'local_only') === opt.id;
+                return (
+                  <label
+                    key={opt.id}
+                    className={`flex cursor-pointer flex-col justify-between rounded-xl border p-3.5 transition ${
+                      selected
+                        ? 'border-amber-500 bg-amber-50/50'
+                        : 'border-stone-200 hover:border-stone-300'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="radio"
+                          name="quickTranslateMode"
+                          checked={selected}
+                          onChange={() => setForm({ ...form, quickTranslateMode: opt.id })}
+                        />
+                        <span className="text-xs font-semibold text-stone-900">{opt.title}</span>
+                      </div>
+                      <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-medium text-stone-600">
+                        {opt.badge}
+                      </span>
+                    </div>
+                    <p className="mt-2 text-[11px] leading-relaxed text-stone-600">{opt.detail}</p>
+                  </label>
+                );
+              })}
+            </div>
           </div>
         </section>
 
@@ -903,12 +973,18 @@ export function SettingsView({
                   <input
                     type="password"
                     value={form.openaiApiKey}
-                    onChange={(e) => setForm({ ...form, openaiApiKey: e.target.value })}
+                    onChange={(e) => {
+                      setPresetKeyClearedNotice(null);
+                      setForm({ ...form, openaiApiKey: e.target.value });
+                    }}
                     placeholder={isLocalModel ? '本机大模型可留空' : 'sk-...'}
                     className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
                   />
                 </div>
               </div>
+              {presetKeyClearedNotice && (
+                <p className="text-[11px] font-medium text-amber-800">{presetKeyClearedNotice}</p>
+              )}
               {ollamaNotice && <p className="text-[11px] text-amber-800">{ollamaNotice}</p>}
             </div>
           ) : (
@@ -1173,28 +1249,50 @@ export function SettingsView({
             </div>
           </div>
 
-          {storageInfo && (
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium ${
-                storageInfo.secretStorage.available
-                  ? 'bg-emerald-50 text-emerald-800'
-                  : 'bg-amber-50 text-amber-800'
-              }`}
-            >
-              {storageInfo.secretStorage.available ? (
-                <>
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  密钥已受系统钥匙串加密保护
-                </>
-              ) : (
-                <>
-                  <Lock className="h-3.5 w-3.5" />
-                  本机权限收敛保护（0700/0600）
-                </>
-              )}
-            </span>
-          )}
+          {storageInfo && (() => {
+            const secretBroken =
+              storageInfo.secretStorage.hasPlaintextSecrets ||
+              storageInfo.secretStorage.keyEncryptFailed;
+            return (
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                  secretBroken
+                    ? 'bg-rose-50 text-rose-800'
+                    : storageInfo.secretStorage.available
+                      ? 'bg-emerald-50 text-emerald-800'
+                      : 'bg-amber-50 text-amber-800'
+                }`}
+              >
+                {secretBroken ? (
+                  <>
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    密钥加密异常（存在未加密明文）
+                  </>
+                ) : storageInfo.secretStorage.available ? (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    密钥已受系统钥匙串加密保护
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3.5 w-3.5" />
+                    本机权限收敛保护（0700/0600）
+                  </>
+                )}
+              </span>
+            );
+          })()}
         </div>
+
+        {(storageInfo?.secretStorage.hasPlaintextSecrets ||
+          storageInfo?.secretStorage.keyEncryptFailed) && (
+          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>
+              检测到当前系统钥匙串加密失败或数据库内仍存在未加密的明文密钥。系统已禁止将明文新密钥静默落盘；请检查系统钥匙串访问授权后点击「保存全部设置」完成重新加密。
+            </span>
+          </div>
+        )}
 
         {storageInfo?.secretStorage.keyDecryptFailed && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
