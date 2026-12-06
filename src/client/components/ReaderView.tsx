@@ -226,6 +226,9 @@ export function ReaderView({
           .flatMap((b) => b.sentences)
           .find((s) => s.id === focusSentenceId) ?? null;
       setActiveSentence(target);
+      if (!target) {
+        setRestoredNotice('原收藏句子在当前正文中已无法定位（可能已被修改或删除）');
+      }
     }
   }, [focusSentenceId, document.blocks]);
 

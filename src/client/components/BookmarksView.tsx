@@ -312,14 +312,23 @@ export function BookmarksView({
                         >
                           <Volume2 className="h-3.5 w-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onJumpToSentence(item.documentId, item.sentenceId)}
-                          className="flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          回原文
-                        </button>
+                        {item.sentenceId ? (
+                          <button
+                            type="button"
+                            onClick={() => onJumpToSentence(item.documentId, item.sentenceId)}
+                            className="flex items-center gap-1 rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            回原文
+                          </button>
+                        ) : (
+                          <span
+                            title="原文已被编辑删除或存在多个相同句子，无法唯一定位；下方已保留原句摘录"
+                            className="inline-flex items-center rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1.5 text-xs text-stone-400"
+                          >
+                            无法定位原句
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleDelete(item.id)}

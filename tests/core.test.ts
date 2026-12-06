@@ -342,6 +342,153 @@ test('blocksToEditableMarkdown round-trips and updateDocument handles title vs c
   db.close();
 });
 
+test('updateDocument preserves/remaps chapters and bookmark sentence links on content edits', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+
+  try {
+    const initialParsed = parseTextOrMarkdownContent(
+      [
+        '## Chapter 1: Setup',
+        '',
+        'First comes calibration.',
+        '',
+        'Check power supply voltage.',
+        '',
+        '## Chapter 2: Operation',
+        '',
+        'The motor stops safely.',
+      ].join('\n'),
+      'markdown'
+    );
+
+    const doc = insertDocument(db, {
+      title: 'Controller Manual',
+      sourceType: 'text',
+      blocks: initialParsed.blocks,
+      chapters: [
+        { id: 'ch-1', title: 'Chapter 1: Setup', startBlockIndex: 0, endBlockIndex: 2 },
+        { id: 'ch-2', title: 'Chapter 2: Operation', startBlockIndex: 3, endBlockIndex: 4 },
+      ],
+    });
+    updateDocumentProgress(db, doc.id, 0.8, 'b5-s1');
+
+    const motorSentence = doc.blocks.flatMap((b) => b.sentences).find((s) => s.text === 'The motor stops safely.');
+    assert.ok(motorSentence);
+    const savedBookmark = addBookmark(db, {
+      kind: 'grammar',
+      keyText: `grammar:${motorSentence.id}`,
+      phonetic: null,
+      verbInfo: null,
+      title: 'Motor stop clause',
+      content: '主谓状安全停机句型',
+      sentenceText: 'The motor stops safely.',
+      documentId: doc.id,
+      documentTitle: doc.title,
+      sentenceId: motorSentence.id,
+    });
+
+    // 1) 仅改标题路径：保留章节、收藏 sentenceId 与阅读进度
+    const titleOnlyResp = await app.request(`/api/documents/${doc.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Controller Manual Rev2' }),
+    });
+    assert.equal(titleOnlyResp.status, 200);
+    const titleOnlyDoc = (await titleOnlyResp.json() as { document: ReturnType<typeof getDocumentById> }).document!;
+    assert.equal(titleOnlyDoc.chapters.length, 2);
+    assert.equal(titleOnlyDoc.progressRatio, 0.8);
+    assert.equal(listBookmarks(db).filter((b) => b.documentId === doc.id)[0].sentenceId, motorSentence.id);
+    assert.equal(listBookmarks(db).filter((b) => b.documentId === doc.id)[0].documentTitle, 'Controller Manual Rev2');
+
+    // 2) 在开头插入一段并修改第一章其他段落：两章目录可导航，且原收藏重映射到新句 ID（不会误指向 First comes calibration.）
+    const editedResp = await app.request(`/api/documents/${doc.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: [
+          'Preface warning added at the very beginning.',
+          '',
+          '## Chapter 1: Setup',
+          '',
+          'First comes calibration.',
+          '',
+          'Verify redundant brake circuit carefully.',
+          '',
+          '## Chapter 2: Operation',
+          '',
+          'The motor stops safely.',
+        ].join('\n'),
+        format: 'markdown',
+      }),
+    });
+    assert.equal(editedResp.status, 200);
+    const editedDoc = (await editedResp.json() as { document: ReturnType<typeof getDocumentById> }).document!;
+    assert.equal(editedDoc.chapters.length, 2, '两章目录必须保留');
+    assert.equal(editedDoc.chapters[0].startBlockIndex, 0);
+    const ch2Blocks = editedDoc.blocks.slice(
+      editedDoc.chapters[1].startBlockIndex,
+      editedDoc.chapters[1].endBlockIndex + 1
+    );
+    assert.ok(ch2Blocks.some((b) => b.text === 'The motor stops safely.'), '第 2 章边界必须准确包含原句');
+
+    const remappedBm = listBookmarks(db).find((b) => b.documentId === doc.id && b.id === savedBookmark.id)!;
+    const allNewSentences = editedDoc.blocks.flatMap((b) => b.sentences);
+    const resolvedSent = allNewSentences.find((s) => s.id === remappedBm.sentenceId);
+    assert.equal(resolvedSent?.text, 'The motor stops safely.');
+    assert.notEqual(resolvedSent?.text, 'First comes calibration.');
+
+    // 3) 若编辑导致出现两句完全相同原句（无法唯一匹配），置空 sentenceId 并保留摘录
+    const dupResp = await app.request(`/api/documents/${doc.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: [
+          '## Chapter 1: Setup',
+          '',
+          'The motor stops safely.',
+          '',
+          '## Chapter 2: Operation',
+          '',
+          'The motor stops safely.',
+        ].join('\n'),
+        format: 'markdown',
+      }),
+    });
+    assert.equal(dupResp.status, 200);
+    const dupBm = listBookmarks(db).find((b) => b.documentId === doc.id && b.id === savedBookmark.id)!;
+    assert.equal(dupBm.sentenceId, '');
+    assert.equal(dupBm.sentenceText, 'The motor stops safely.');
+
+    // 恢复唯一定位后，4) 再测试原句确已删除的场景：置空 sentenceId 并保留原句摘录
+    updateDocument(db, doc.id, {
+      blocks: parseTextOrMarkdownContent('## Chapter 1: Setup\n\n## Chapter 2: Operation\n\nThe motor stops safely.', 'markdown').blocks,
+    });
+    assert.ok(listBookmarks(db).filter((b) => b.documentId === doc.id)[0].sentenceId);
+
+    const deletedSentResp = await app.request(`/api/documents/${doc.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        content: '## Chapter 1: Setup\n\nSetup ready.\n\n## Chapter 2: Operation\n\nEmergency shutdown engaged.',
+        format: 'markdown',
+      }),
+    });
+    assert.equal(deletedSentResp.status, 200);
+    const delBm = listBookmarks(db).find((b) => b.documentId === doc.id && b.id === savedBookmark.id)!;
+    assert.equal(delBm.sentenceId, '');
+    assert.equal(delBm.sentenceText, 'The motor stops safely.');
+
+    // 5) 核查前端收藏本与复习中心在无法定位时呈现提示并保留摘录
+    for (const file of ['BookmarksView.tsx', 'FlashcardReview.tsx']) {
+      const src = await fs.readFile(path.join(process.cwd(), 'src', 'client', 'components', file), 'utf8');
+      assert.match(src, /无法定位原句/);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 test('API CORS & POST /api/documents/import-html handle extension requests and anti-bot guard', async () => {
   const db = createDatabase(':memory:');
   const app = createApp(db);

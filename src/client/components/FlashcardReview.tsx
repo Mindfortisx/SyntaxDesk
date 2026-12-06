@@ -365,16 +365,25 @@ export function FlashcardReview({
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
                   <span>来源：《{currentCard.documentTitle}》</span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onJumpToSentence(currentCard.documentId, currentCard.sentenceId)
-                    }
-                    className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    回原文查看
-                  </button>
+                  {currentCard.sentenceId ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onJumpToSentence(currentCard.documentId, currentCard.sentenceId)
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      回原文查看
+                    </button>
+                  ) : (
+                    <span
+                      title="原文已被编辑删除或存在多个相同句子，无法唯一定位"
+                      className="inline-flex items-center rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-xs text-stone-400"
+                    >
+                      无法定位原句
+                    </span>
+                  )}
                 </div>
 
                 {/* SM-2 Rating Buttons */}

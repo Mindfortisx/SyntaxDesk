@@ -478,7 +478,139 @@ export function deleteDocument(db: DatabaseSync, id: string): boolean {
   return res.changes > 0;
 }
 
-/** 更新文档标题、来源链接或正文块内容（正文变动时同步清理旧分析缓存）。 */
+/** 规范化比对文本中的连续空白，用于文档改写后重对齐章节与收藏原句。 */
+function normalizeMatchText(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim();
+}
+
+/** 在文档正文重排后，依据原章节标题、块内容或存活句锚点重映射各章节边界并保持连续有效索引。 */
+function remapDocumentChapters(
+  oldBlocks: DocumentBlock[],
+  oldChapters: DocumentChapter[],
+  newBlocks: DocumentBlock[]
+): DocumentChapter[] {
+  if (oldChapters.length === 0 || newBlocks.length === 0) {
+    return [];
+  }
+
+  /** 在新块序列指定下界起查找同时匹配或近似匹配某旧块的索引。 */
+  const findAnchoredIndex = (ch: DocumentChapter, minIdx: number): number | null => {
+    const oldStart = oldBlocks[ch.startBlockIndex];
+    const targetTitle = normalizeMatchText(ch.title);
+    const oldStartText = oldStart ? normalizeMatchText(oldStart.text) : '';
+
+    // 优先 1：匹配旧章节首块内容，或同文本的标题块（h1/h2/h3）
+    for (let j = minIdx; j < newBlocks.length; j += 1) {
+      const nb = newBlocks[j];
+      const nText = normalizeMatchText(nb.text);
+      if (oldStart && nb.type === oldStart.type && nText === oldStartText) {
+        return j;
+      }
+      if (targetTitle && (nb.type === 'h1' || nb.type === 'h2' || nb.type === 'h3') && nText === targetTitle) {
+        return j;
+      }
+    }
+
+    // 优先 2：若首块已被微调，用本章其余块或句子锚点向前反推该章起点
+    const upperOld = Math.min(oldBlocks.length - 1, ch.endBlockIndex);
+    for (let bi = ch.startBlockIndex + 1; bi <= upperOld; bi += 1) {
+      const ob = oldBlocks[bi];
+      const obText = normalizeMatchText(ob.text);
+      const firstSentenceText = ob.sentences[0] ? normalizeMatchText(ob.sentences[0].text) : '';
+      for (let j = minIdx; j < newBlocks.length; j += 1) {
+        const nb = newBlocks[j];
+        const exactBlock = nb.type === ob.type && normalizeMatchText(nb.text) === obText;
+        const matchedSentence =
+          Boolean(firstSentenceText) &&
+          nb.sentences.some((s) => normalizeMatchText(s.text) === firstSentenceText);
+        if (exactBlock || matchedSentence) {
+          if (
+            bi === ch.startBlockIndex + 1 &&
+            j - 1 >= minIdx &&
+            (newBlocks[j - 1].type === 'h1' || newBlocks[j - 1].type === 'h2' || newBlocks[j - 1].type === 'h3')
+          ) {
+            return j - 1;
+          }
+          return j;
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const remapped: DocumentChapter[] = [];
+  let nextMinIdx = 0;
+
+  for (let cIdx = 0; cIdx < oldChapters.length; cIdx += 1) {
+    const ch = oldChapters[cIdx];
+    if (nextMinIdx >= newBlocks.length) break;
+
+    let startIdx: number;
+    if (cIdx === 0) {
+      // 在文章开头插入新段落时归入第 1 章，避免首章之前出现章节外的孤立内容
+      startIdx = 0;
+    } else {
+      const anchored = findAnchoredIndex(ch, nextMinIdx);
+      if (anchored !== null) {
+        startIdx = anchored;
+      } else {
+        const ratio = ch.startBlockIndex / Math.max(1, oldBlocks.length);
+        startIdx = Math.max(nextMinIdx, Math.min(newBlocks.length - 1, Math.round(ratio * newBlocks.length)));
+      }
+    }
+
+    remapped.push({
+      id: ch.id,
+      title: ch.title,
+      startBlockIndex: startIdx,
+      endBlockIndex: startIdx,
+    });
+    nextMinIdx = startIdx + 1;
+  }
+
+  for (let i = 0; i < remapped.length; i += 1) {
+    remapped[i].endBlockIndex =
+      i < remapped.length - 1 ? remapped[i + 1].startBlockIndex - 1 : newBlocks.length - 1;
+  }
+
+  return remapped;
+}
+
+/** 正文重分句后按唯一文本匹配重新绑定该文档已有收藏的 sentence_id；已删除或无法唯一匹配时置空并保留原句摘录。 */
+function remapDocumentBookmarks(
+  db: DatabaseSync,
+  documentId: string,
+  newBlocks: DocumentBlock[]
+): void {
+  const rows = db
+    .prepare('SELECT id, sentence_id, sentence_text FROM bookmarks WHERE document_id = ?')
+    .all(documentId) as Array<{ id: string; sentence_id: string; sentence_text: string }>;
+  if (rows.length === 0) return;
+
+  const sentenceIdsByText = new Map<string, string[]>();
+  for (const block of newBlocks) {
+    for (const s of block.sentences) {
+      const key = normalizeMatchText(s.text);
+      if (!key) continue;
+      const list = sentenceIdsByText.get(key);
+      if (list) list.push(s.id);
+      else sentenceIdsByText.set(key, [s.id]);
+    }
+  }
+
+  const updateStmt = db.prepare('UPDATE bookmarks SET sentence_id = ? WHERE id = ?');
+  for (const row of rows) {
+    const key = normalizeMatchText(row.sentence_text);
+    const hits = key ? sentenceIdsByText.get(key) ?? [] : [];
+    const nextSentenceId = hits.length === 1 ? hits[0] : '';
+    if (nextSentenceId !== row.sentence_id) {
+      updateStmt.run(nextSentenceId, row.id);
+    }
+  }
+}
+
+/** 更新文档标题、来源链接或正文块内容（正文变动时重映射章节、重对齐收藏原句并清理旧分析缓存）。 */
 export function updateDocument(
   db: DatabaseSync,
   id: string,
@@ -499,34 +631,44 @@ export function updateDocument(
     patch.sourceRef !== undefined ? patch.sourceRef.trim() : existing.sourceRef;
   const now = new Date().toISOString();
 
-  if (patch.blocks) {
-    const wordCount = countEnglishWords(patch.blocks);
-    const sentenceCount = countSentences(patch.blocks);
-    db.prepare(
-      `UPDATE documents
-       SET title = ?, source_ref = ?, blocks_json = ?, chapters_json = '[]', word_count = ?, sentence_count = ?,
-           progress_ratio = 0, last_sentence_id = NULL, last_scroll_y = 0, updated_at = ?
-       WHERE id = ?`
-    ).run(
-      nextTitle,
-      nextSourceRef,
-      JSON.stringify(patch.blocks),
-      wordCount,
-      sentenceCount,
-      now,
-      id
-    );
-    db.prepare('DELETE FROM analysis_cache WHERE document_id = ?').run(id);
-  } else {
-    db.prepare(
-      `UPDATE documents
-       SET title = ?, source_ref = ?, updated_at = ?
-       WHERE id = ?`
-    ).run(nextTitle, nextSourceRef, now, id);
-  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (patch.blocks) {
+      const wordCount = countEnglishWords(patch.blocks);
+      const sentenceCount = countSentences(patch.blocks);
+      const nextChapters = remapDocumentChapters(existing.blocks, existing.chapters, patch.blocks);
+      db.prepare(
+        `UPDATE documents
+         SET title = ?, source_ref = ?, blocks_json = ?, chapters_json = ?, word_count = ?, sentence_count = ?,
+             progress_ratio = 0, last_sentence_id = NULL, last_scroll_y = 0, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        nextTitle,
+        nextSourceRef,
+        JSON.stringify(patch.blocks),
+        JSON.stringify(nextChapters),
+        wordCount,
+        sentenceCount,
+        now,
+        id
+      );
+      db.prepare('DELETE FROM analysis_cache WHERE document_id = ?').run(id);
+      remapDocumentBookmarks(db, id, patch.blocks);
+    } else {
+      db.prepare(
+        `UPDATE documents
+         SET title = ?, source_ref = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(nextTitle, nextSourceRef, now, id);
+    }
 
-  if (nextTitle !== existing.title) {
-    db.prepare('UPDATE bookmarks SET document_title = ? WHERE document_id = ?').run(nextTitle, id);
+    if (nextTitle !== existing.title) {
+      db.prepare('UPDATE bookmarks SET document_title = ? WHERE document_id = ?').run(nextTitle, id);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 
   return getDocumentById(db, id);
