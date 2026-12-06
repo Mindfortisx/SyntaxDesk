@@ -106,6 +106,57 @@ export async function detectLocalOllamaModels(baseUrl = 'http://127.0.0.1:11434'
   }
 }
 
+/** 提取服务器配置 URL 的协议主机端口标识，供测试连接前对比服务商变更。 */
+function extractServerEndpointOrigin(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return /^https?:$/i.test(parsed.protocol) ? parsed.origin.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 合并并校验测试连接时的大模型配置：若更改了 OpenAI 兼容服务商地址，严禁沿用已保存的旧服务商 API Key。 */
+export function resolveSafeLlmTestSettings(
+  saved: AppSettings,
+  incoming: Partial<AppSettings>
+): AppSettings {
+  const merged: AppSettings = { ...saved, ...incoming };
+  if (merged.llmProvider !== 'openai_compat') {
+    return merged;
+  }
+
+  const savedOrigin = extractServerEndpointOrigin(saved.openaiBaseUrl);
+  const nextOrigin = extractServerEndpointOrigin(merged.openaiBaseUrl);
+  const savedKey = saved.openaiApiKey.trim();
+  const nextIsLocal = isLocalOpenAIEndpoint(merged.openaiBaseUrl);
+  const switchedOrigin = Boolean(
+    incoming.openaiBaseUrl !== undefined &&
+      savedOrigin &&
+      (!nextOrigin || savedOrigin !== nextOrigin)
+  );
+
+  if (switchedOrigin || (incoming.openaiBaseUrl !== undefined && nextIsLocal && !isLocalOpenAIEndpoint(saved.openaiBaseUrl))) {
+    // 若客户端改了 Base URL 却没传新 Key（undefined），禁止继承库里原服务商的 Key
+    if (incoming.openaiApiKey === undefined) {
+      merged.openaiApiKey = '';
+      return merged;
+    }
+    const incomingKey = incoming.openaiApiKey.trim();
+    if (incomingKey && savedKey && incomingKey === savedKey) {
+      if (nextIsLocal) {
+        merged.openaiApiKey = '';
+        return merged;
+      }
+      throw new Error('检测到模型服务地址已更换，为防止旧服务商 API Key 外发，请先清空并填写新服务商的 API Key。');
+    }
+  }
+
+  return merged;
+}
+
 /** 根据当前系统设置提取生效的大模型厂商、模型名称、API Key 与端点地址（本机端点自动放行免填 Key）。 */
 function getActiveModelConfig(settings: AppSettings) {
   if (settings.llmProvider === 'gemini') {

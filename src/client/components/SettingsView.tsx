@@ -48,8 +48,11 @@ import type {
 import { api } from '../api.js';
 import {
   applyLlmPresetToForm,
+  extractEndpointOrigin,
   isLocalLlmConfigured,
   LLM_PRESETS,
+  sanitizeOpenAIKeyBeforeRequest,
+  updateOpenAIBaseUrlInForm,
   type LlmPreset,
 } from '../constants/llmPresets.js';
 import { useSpeech } from '../hooks/useSpeech.js';
@@ -198,6 +201,7 @@ export function SettingsView({
   } | null>(null);
 
   const lastSyncedSettingsRef = useRef<AppSettings>(settings);
+  const openaiKeyOriginRef = useRef<string>(extractEndpointOrigin(settings.openaiBaseUrl));
   const recordingBoxRef = useRef<HTMLDivElement | null>(null);
 
   const previewSpeech = useSpeech({ settings: form });
@@ -214,6 +218,12 @@ export function SettingsView({
       });
       return nextForm;
     });
+    if (
+      settings.openaiApiKey !== prevSynced.openaiApiKey ||
+      settings.openaiBaseUrl !== prevSynced.openaiBaseUrl
+    ) {
+      openaiKeyOriginRef.current = extractEndpointOrigin(settings.openaiBaseUrl);
+    }
     lastSyncedSettingsRef.current = settings;
   }, [settings]);
 
@@ -349,11 +359,19 @@ export function SettingsView({
   /** 提交保存完整设置表单到本地 SQLite。 */
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const { form: safeForm, blocked } = sanitizeOpenAIKeyBeforeRequest(form, openaiKeyOriginRef.current);
+    if (blocked) {
+      setForm(safeForm);
+      setPresetKeyClearedNotice('检测到模型服务地址已更换，已自动清空旧服务商 API Key，请填入新密钥后再保存。');
+      setSaveError('请填写与当前模型服务地址匹配的新 API Key。');
+      return;
+    }
     setSaving(true);
     setSaveNotice(null);
     setSaveError(null);
     try {
-      await onSaveSettings(form);
+      await onSaveSettings(safeForm);
+      openaiKeyOriginRef.current = extractEndpointOrigin(safeForm.openaiBaseUrl);
       setSaveNotice('配置已保存到本地 SQLite。');
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : '保存设置失败');
@@ -363,12 +381,23 @@ export function SettingsView({
     }
   };
 
-  /** 使用当前表单中的模型和 API Key 测试大模型连通性。 */
+  /** 使用当前表单中的模型和 API Key 测试大模型连通性（先校验密钥与服务地址归属一致）。 */
   const handleTest = async () => {
+    const { form: safeForm, blocked } = sanitizeOpenAIKeyBeforeRequest(form, openaiKeyOriginRef.current);
+    if (blocked) {
+      setForm(safeForm);
+      openaiKeyOriginRef.current = extractEndpointOrigin(safeForm.openaiBaseUrl);
+      setPresetKeyClearedNotice('检测到模型服务地址已更换，为防止旧 API Key 外发已自动清空，请重新填写后再测试。');
+      setTestResult({
+        ok: false,
+        text: '请先填写新服务商对应的 API Key 再测试连接。',
+      });
+      return;
+    }
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await api.testLlm(form);
+      const res = await api.testLlm(safeForm);
       setTestResult({
         ok: true,
         text: `连接成功（${res.provider} / ${res.model}）：${res.reply ?? 'OK'}`,
@@ -411,6 +440,9 @@ export function SettingsView({
     const hadKey = Boolean(form.openaiApiKey.trim());
     const next = applyLlmPresetToForm(form, preset);
     setForm(next);
+    if (next.llmProvider === 'openai_compat') {
+      openaiKeyOriginRef.current = extractEndpointOrigin(next.openaiBaseUrl);
+    }
     setTestResult(null);
     setOllamaNotice(null);
     if (hadKey && !next.openaiApiKey) {
@@ -424,6 +456,19 @@ export function SettingsView({
     }
     if (preset.isOllama) {
       await handleDetectOllama(next.openaiBaseUrl, next);
+    }
+  };
+
+  /** 手动修改模型 Base URL 时检测是否切换服务商并即时隔离旧 API Key。 */
+  const handleManualBaseUrlChange = (nextBaseUrl: string) => {
+    const res = updateOpenAIBaseUrlInForm(form, nextBaseUrl, openaiKeyOriginRef.current);
+    openaiKeyOriginRef.current = res.nextBoundOrigin;
+    setForm(res.form);
+    setTestResult(null);
+    if (res.keyCleared) {
+      setPresetKeyClearedNotice(
+        '检测到模型服务地址已更换，为防止旧 API Key 发往新服务商已自动清空，请重新填写密钥。'
+      );
     }
   };
 
@@ -926,7 +971,7 @@ export function SettingsView({
                   <input
                     type="text"
                     value={form.openaiBaseUrl}
-                    onChange={(e) => setForm({ ...form, openaiBaseUrl: e.target.value })}
+                    onChange={(e) => handleManualBaseUrlChange(e.target.value)}
                     placeholder="https://api.deepseek.com/v1"
                     className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs outline-none focus:border-amber-500"
                   />
@@ -974,6 +1019,7 @@ export function SettingsView({
                     type="password"
                     value={form.openaiApiKey}
                     onChange={(e) => {
+                      openaiKeyOriginRef.current = extractEndpointOrigin(form.openaiBaseUrl);
                       setPresetKeyClearedNotice(null);
                       setForm({ ...form, openaiApiKey: e.target.value });
                     }}

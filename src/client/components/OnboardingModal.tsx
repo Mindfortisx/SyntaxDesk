@@ -13,10 +13,14 @@ import type { AppSettings, DictStats } from '../../shared/types.js';
 import { api } from '../api.js';
 import {
   applyLlmPresetToForm,
+  extractEndpointOrigin,
   isLocalLlmConfigured,
   LLM_PRESETS,
+  sanitizeOpenAIKeyBeforeRequest,
+  updateOpenAIBaseUrlInForm,
   type LlmPreset,
 } from '../constants/llmPresets.js';
+import { useRef } from 'react';
 
 interface OnboardingModalProps {
   open: boolean;
@@ -46,21 +50,43 @@ export function OnboardingModal({
   const [ollamaHint, setOllamaHint] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testFeedback, setTestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [keyClearedHint, setKeyClearedHint] = useState<string | null>(null);
   const [dictLoading, setDictLoading] = useState(false);
   const [dictFeedback, setDictFeedback] = useState<string | null>(null);
   const [busyFinishing, setBusyFinishing] = useState(false);
+  const openaiKeyOriginRef = useRef<string>(extractEndpointOrigin(settings.openaiBaseUrl));
 
   if (!open) return null;
 
   /** 选中并填充一个常用大模型预设，若为本机 Ollama 则自动尝试拉取模型列表。 */
   const handleSelectPreset = async (preset: LlmPreset) => {
+    const hadKey = Boolean(form.openaiApiKey.trim());
     setSelectedPreset(preset);
     const next = applyLlmPresetToForm(form, preset);
     setForm(next);
+    if (next.llmProvider === 'openai_compat') {
+      openaiKeyOriginRef.current = extractEndpointOrigin(next.openaiBaseUrl);
+    }
+    setKeyClearedHint(
+      hadKey && !next.openaiApiKey
+        ? '已切换模型服务商并自动清空原 API Key，请重新填写后再测试连接。'
+        : null
+    );
     setTestFeedback(null);
     setOllamaHint(null);
     if (preset.isOllama) {
       await handleDetectOllama(next.openaiBaseUrl, next);
+    }
+  };
+
+  /** 手动编辑向导中的 Base URL 时检查是否切换服务商并自动隔离旧 API Key。 */
+  const handleManualBaseUrlChange = (nextBaseUrl: string) => {
+    const res = updateOpenAIBaseUrlInForm(form, nextBaseUrl, openaiKeyOriginRef.current);
+    openaiKeyOriginRef.current = res.nextBoundOrigin;
+    setForm(res.form);
+    setTestFeedback(null);
+    if (res.keyCleared) {
+      setKeyClearedHint('检测到模型服务地址已更换，已自动清空旧 API Key 防止外发，请重新填写。');
     }
   };
 
@@ -86,23 +112,35 @@ export function OnboardingModal({
     }
   };
 
-  /** 保存向导中填写的大模型设置并测试接口连通性。 */
+  /** 保存向导中填写的大模型设置并测试接口连通性（先拦截跨服务商旧 Key）。 */
   const handleTestAndSaveAi = async () => {
+    const { form: safeForm, blocked } = sanitizeOpenAIKeyBeforeRequest(form, openaiKeyOriginRef.current);
+    if (blocked) {
+      setForm(safeForm);
+      openaiKeyOriginRef.current = extractEndpointOrigin(safeForm.openaiBaseUrl);
+      setKeyClearedHint('检测到模型服务地址已更换，已自动清空旧 API Key，请填入新密钥。');
+      setTestFeedback({
+        ok: false,
+        text: '请先填写新服务商对应的 API Key 再测试连接。',
+      });
+      return;
+    }
     setTesting(true);
     setTestFeedback(null);
     try {
-      const res = await api.testLlm(form);
+      const res = await api.testLlm(safeForm);
       await onSaveSettings({
-        llmProvider: form.llmProvider,
-        openaiBaseUrl: form.openaiBaseUrl,
-        openaiModel: form.openaiModel,
-        openaiApiKey: form.openaiApiKey,
-        geminiModel: form.geminiModel,
-        geminiApiKey: form.geminiApiKey,
+        llmProvider: safeForm.llmProvider,
+        openaiBaseUrl: safeForm.openaiBaseUrl,
+        openaiModel: safeForm.openaiModel,
+        openaiApiKey: safeForm.openaiApiKey,
+        geminiModel: safeForm.geminiModel,
+        geminiApiKey: safeForm.geminiApiKey,
       });
+      openaiKeyOriginRef.current = extractEndpointOrigin(safeForm.openaiBaseUrl);
       setTestFeedback({
         ok: true,
-        text: `连接成功并已保存（${res.model ?? form.openaiModel}）`,
+        text: `连接成功并已保存（${res.model ?? safeForm.openaiModel}）`,
       });
     } catch (err) {
       setTestFeedback({
@@ -241,7 +279,7 @@ export function OnboardingModal({
                       <input
                         type="text"
                         value={form.openaiBaseUrl}
-                        onChange={(e) => setForm({ ...form, openaiBaseUrl: e.target.value })}
+                        onChange={(e) => handleManualBaseUrlChange(e.target.value)}
                         className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                       />
                     </div>
@@ -288,7 +326,11 @@ export function OnboardingModal({
                       <input
                         type="password"
                         value={form.openaiApiKey}
-                        onChange={(e) => setForm({ ...form, openaiApiKey: e.target.value })}
+                        onChange={(e) => {
+                          openaiKeyOriginRef.current = extractEndpointOrigin(form.openaiBaseUrl);
+                          setKeyClearedHint(null);
+                          setForm({ ...form, openaiApiKey: e.target.value });
+                        }}
                         placeholder={localEndpointReady ? '本机模型无需填写' : 'sk-...'}
                         className="w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
                       />
@@ -318,6 +360,7 @@ export function OnboardingModal({
                   </div>
                 )}
 
+                {keyClearedHint && <p className="text-[11px] font-medium text-amber-800">{keyClearedHint}</p>}
                 {ollamaHint && <p className="text-[11px] text-amber-800">{ollamaHint}</p>}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

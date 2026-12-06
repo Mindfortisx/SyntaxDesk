@@ -98,14 +98,15 @@ export function isLocalLlmConfigured(settings: AppSettings): boolean {
   }
 }
 
-/** 提取大模型端点 URL 的协议与主机端口标识，用于判断是否切换了不同服务商。 */
-function extractEndpointOrigin(rawUrl: string): string {
+/** 提取大模型端点 URL 的协议与主机端口标识（不完整 URL 返回空串），用于判断是否切换了不同服务商。 */
+export function extractEndpointOrigin(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
   try {
-    return new URL(trimmed).origin.toLowerCase();
+    const parsed = new URL(trimmed);
+    return /^https?:$/i.test(parsed.protocol) ? parsed.origin.toLowerCase() : '';
   } catch {
-    return trimmed.replace(/\/+$/, '').toLowerCase();
+    return '';
   }
 }
 
@@ -121,7 +122,7 @@ export function applyLlmPresetToForm(form: AppSettings, preset: LlmPreset): AppS
 
   const prevOrigin = extractEndpointOrigin(form.openaiBaseUrl);
   const nextOrigin = extractEndpointOrigin(preset.baseUrl);
-  const switchedProviderOrigin = Boolean(prevOrigin && prevOrigin !== nextOrigin);
+  const switchedProviderOrigin = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
 
   return {
     ...form,
@@ -131,4 +132,66 @@ export function applyLlmPresetToForm(form: AppSettings, preset: LlmPreset): AppS
     // 切换不同 OpenAI 兼容服务商或切往免密钥本地端点时，清空旧密钥防止误发到第三方地址
     openaiApiKey: !preset.requiresKey || switchedProviderOrigin ? '' : form.openaiApiKey,
   };
+}
+
+/** 手动编辑 Base URL 时校验是否跨越了服务商 Origin；换新服务商或本机免密地址时自动清空原 Key，仅调整同域名路径时予以保留。 */
+export function updateOpenAIBaseUrlInForm(
+  form: AppSettings,
+  nextBaseUrl: string,
+  keyBoundOrigin = ''
+): { form: AppSettings; keyCleared: boolean; nextBoundOrigin: string } {
+  const effectiveBoundOrigin = keyBoundOrigin || extractEndpointOrigin(form.openaiBaseUrl);
+  const nextOrigin = extractEndpointOrigin(nextBaseUrl);
+  const nextFormBase: AppSettings = {
+    ...form,
+    openaiBaseUrl: nextBaseUrl,
+  };
+  const nextIsLocal = isLocalLlmConfigured({
+    ...nextFormBase,
+    llmProvider: 'openai_compat',
+  });
+  const hasExistingKey = Boolean(form.openaiApiKey.trim());
+  const switchedOrigin = Boolean(
+    effectiveBoundOrigin && nextOrigin && effectiveBoundOrigin !== nextOrigin
+  );
+
+  if (hasExistingKey && (nextIsLocal || switchedOrigin)) {
+    return {
+      form: {
+        ...nextFormBase,
+        openaiApiKey: '',
+      },
+      keyCleared: true,
+      nextBoundOrigin: nextOrigin,
+    };
+  }
+
+  return {
+    form: nextFormBase,
+    keyCleared: false,
+    // 编辑中途处于不完整 URL 时继续记住原 Key 归属 Origin，防止删空重写后绕过检测
+    nextBoundOrigin: nextOrigin || effectiveBoundOrigin,
+  };
+}
+
+/** 在发起大模型测试或保存前进行最后一道安全校验，若检测到当前密钥仍属于另一服务商 Origin 则立即剥离。 */
+export function sanitizeOpenAIKeyBeforeRequest(
+  form: AppSettings,
+  keyBoundOrigin: string
+): { form: AppSettings; blocked: boolean } {
+  if (form.llmProvider !== 'openai_compat' || !form.openaiApiKey.trim()) {
+    return { form, blocked: false };
+  }
+  const currentOrigin = extractEndpointOrigin(form.openaiBaseUrl);
+  const targetIsLocal = isLocalLlmConfigured(form);
+  const mismatchedOrigin = Boolean(
+    keyBoundOrigin && (!currentOrigin || currentOrigin !== keyBoundOrigin)
+  );
+  if (targetIsLocal || mismatchedOrigin) {
+    return {
+      form: { ...form, openaiApiKey: '' },
+      blocked: true,
+    };
+  }
+  return { form, blocked: false };
 }

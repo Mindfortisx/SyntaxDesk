@@ -71,6 +71,7 @@ import { recognizeRegionImage } from './services/regionOcr.js';
 import {
   detectLocalOllamaModels,
   lookupAcademicTermWithAI,
+  resolveSafeLlmTestSettings,
   runDeepAnalysis,
   testLLMConnection,
 } from './services/llm.js';
@@ -910,7 +911,7 @@ export function createApp(
   app.post('/api/settings/test-llm', async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as Partial<AppSettings>;
-      const merged: AppSettings = { ...getSettings(db), ...body };
+      const merged = resolveSafeLlmTestSettings(getSettings(db), body);
       const res = await testLLMConnection(merged);
       return c.json(res);
     } catch (err) {

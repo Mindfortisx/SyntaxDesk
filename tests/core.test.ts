@@ -80,8 +80,14 @@ import {
   shouldPreserveDirtyNoteDraft,
   upsertWebPageMarker,
 } from '../src/client/utils/markdown.js';
-import type { NoteItem, NoteUpdateInput } from '../src/shared/types.js';
-import { LLM_PRESETS, applyLlmPresetToForm } from '../src/client/constants/llmPresets.js';
+import type { AppSettings, NoteItem, NoteUpdateInput } from '../src/shared/types.js';
+import {
+  LLM_PRESETS,
+  applyLlmPresetToForm,
+  extractEndpointOrigin,
+  sanitizeOpenAIKeyBeforeRequest,
+  updateOpenAIBaseUrlInForm,
+} from '../src/client/constants/llmPresets.js';
 import { computeSm2NextState } from '../src/shared/srsMath.js';
 import {
   assertSafePublicUrl,
@@ -1939,6 +1945,125 @@ test('applyLlmPresetToForm clears old OpenAI-compatible API key when switching p
   const switchedGemini = applyLlmPresetToForm(baseForm, geminiPreset);
   assert.equal(switchedGemini.llmProvider, 'gemini');
   assert.equal(switchedGemini.geminiApiKey, 'AIza-gemini-key-456');
+});
+
+test('Manual Base URL changes clear old provider API key on UI & server and preserve key for same-origin path edits', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; auth: string | null }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    requests.push({ url, auth: headers.get('Authorization') });
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: '{"status":"ok"}' } }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const providerA = 'https://provider-a.example.test/v1';
+    const providerAAltPath = 'https://provider-a.example.test/beta/v2';
+    const providerB = 'https://provider-b.example.test/v1';
+    const keyA = 'sk-provider-a-fake-111';
+    const keyB = 'sk-provider-b-fake-222';
+
+    saveSettings(db, {
+      llmProvider: 'openai_compat',
+      openaiBaseUrl: providerA,
+      openaiModel: 'model-a',
+      openaiApiKey: keyA,
+    });
+
+    // 1) 前端手动从 A 逐字删改或替换为 B 时必须清除 A 的密钥；若同一服务商仅调路径则保留原密钥
+    let form: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      llmProvider: 'openai_compat',
+      openaiBaseUrl: providerA,
+      openaiModel: 'model-a',
+      openaiApiKey: keyA,
+    };
+    let boundOrigin = extractEndpointOrigin(form.openaiBaseUrl);
+
+    // 1a) 同服务商仅修改路径，保留 Key A
+    const pathEdited = updateOpenAIBaseUrlInForm(form, providerAAltPath, boundOrigin);
+    assert.equal(pathEdited.keyCleared, false);
+    assert.equal(pathEdited.form.openaiApiKey, keyA);
+
+    // 1b) 从服务 A 清空成半截字符再改为服务 B（模拟手动编辑中途不完整 URL）
+    const partialEdit = updateOpenAIBaseUrlInForm(form, 'https://', boundOrigin);
+    boundOrigin = partialEdit.nextBoundOrigin;
+    const partialSanitize = sanitizeOpenAIKeyBeforeRequest(partialEdit.form, boundOrigin);
+    assert.equal(partialSanitize.blocked, true);
+    assert.equal(partialSanitize.form.openaiApiKey, '');
+
+    const switchedToB = updateOpenAIBaseUrlInForm(partialEdit.form, providerB, boundOrigin);
+    assert.equal(switchedToB.keyCleared, true);
+    assert.equal(switchedToB.form.openaiApiKey, '');
+    form = switchedToB.form;
+    boundOrigin = switchedToB.nextBoundOrigin;
+
+    // 2) 服务端双重拦截：库内为服务 A + Key A，如果请求切到服务 B 但未带新 Key 或误携带 Key A，不得向 B 发任何请求
+    for (const badPayload of [
+      { llmProvider: 'openai_compat', openaiBaseUrl: providerB, openaiModel: 'model-b' },
+      { llmProvider: 'openai_compat', openaiBaseUrl: providerB, openaiModel: 'model-b', openaiApiKey: keyA },
+    ]) {
+      const blockedResp = await app.request('/api/settings/test-llm', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(badPayload),
+      });
+      assert.equal(blockedResp.status, 400);
+      assert.equal(requests.length, 0, '换新服务商且无新 Key 时，B 不得收到任何请求或 A 的 Key');
+    }
+
+    // 3) 同一服务商仅调整接口路径时，测试连接携带原 Key 发往新路径成功
+    const sameOriginResp = await app.request('/api/settings/test-llm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        llmProvider: 'openai_compat',
+        openaiBaseUrl: providerAAltPath,
+        openaiModel: 'model-a',
+      }),
+    });
+    assert.equal(sameOriginResp.status, 200);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, `${providerAAltPath}/chat/completions`);
+    assert.equal(requests[0].auth, `Bearer ${keyA}`);
+
+    // 4) 填入服务 B 的新 Key 后测试连接发往 B 并携带 B 的 Key 成功
+    form = { ...form, openaiApiKey: keyB };
+    assert.equal(sanitizeOpenAIKeyBeforeRequest(form, boundOrigin).blocked, false);
+    const okBResp = await app.request('/api/settings/test-llm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        llmProvider: 'openai_compat',
+        openaiBaseUrl: providerB,
+        openaiModel: 'model-b',
+        openaiApiKey: keyB,
+      }),
+    });
+    assert.equal(okBResp.status, 200);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].url, `${providerB}/chat/completions`);
+    assert.equal(requests[1].auth, `Bearer ${keyB}`);
+
+    // 5) 核查设置页与首次引导弹窗均已接入手动变更防串号机制
+    for (const file of ['SettingsView.tsx', 'OnboardingModal.tsx']) {
+      const src = await fs.readFile(path.join(process.cwd(), 'src', 'client', 'components', file), 'utf8');
+      assert.match(src, /updateOpenAIBaseUrlInForm/);
+      assert.match(src, /sanitizeOpenAIKeyBeforeRequest/);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    db.close();
+  }
 });
 
 test('quickTranslate defaults to local_only without external fetch and only calls network when online_free is enabled', async () => {
