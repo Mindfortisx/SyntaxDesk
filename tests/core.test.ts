@@ -15,8 +15,11 @@ import {
   addBookmark,
   addMasteredWord,
   createDatabase,
+  createNote,
   deleteBookmark,
+  findDocumentNote,
   getDocumentById,
+  getNoteById,
   getSettings,
   insertDocument,
   listBookmarks,
@@ -1133,6 +1136,70 @@ test('Notes CRUD, document/web association migration, filtering, and Markdown ex
 
   db.close();
   await fs.rm(tmpDbPath, { force: true }).catch(() => {});
+});
+
+test('findDocumentNote enforces exact hostname match when migrating legacy web notes across prefix-similar domains', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+
+  try {
+    // 1) 单边负例：仅存在 docs.example.org.cn 的旧格式网页笔记，查 docs.example.org 站点不得命中也不得改写归属
+    const cnOnlyNote = createNote(db, {
+      title: 'CN Docs Guide',
+      content: 'CN domain only content',
+      documentId: 'web:https://docs.example.org.cn/guide',
+      sourceUrl: 'https://docs.example.org.cn/guide',
+    });
+
+    const falseHitWithUrl = await (
+      await app.request(
+        `/api/notes/for-document?documentId=${encodeURIComponent('web-site:docs.example.org')}&sourceUrl=${encodeURIComponent('https://docs.example.org/intro')}`
+      )
+    ).json() as { note: NoteItem | null };
+    assert.equal(falseHitWithUrl.note, null);
+
+    const falseHitNoUrl = findDocumentNote(db, 'web-site:docs.example.org');
+    assert.equal(falseHitNoUrl, null);
+    assert.equal(getNoteById(db, cnOnlyNote.id)?.documentId, 'web:https://docs.example.org.cn/guide');
+
+    // 2) 双域名并存验收：各自查询任一站点，只按精确主机名迁移同站不同页面，另一域名保持原归属与内容不变
+    const orgNote = createNote(db, {
+      title: 'ORG Docs Page1',
+      content: 'ORG domain content',
+      documentId: 'web:https://docs.example.org/page1',
+      sourceUrl: 'https://docs.example.org/page1',
+    });
+
+    const orgSiteHit = await (
+      await app.request(
+        `/api/notes/for-document?documentId=${encodeURIComponent('web-site:docs.example.org')}&sourceUrl=${encodeURIComponent('https://docs.example.org/page2')}`
+      )
+    ).json() as { note: NoteItem | null };
+    assert.equal(orgSiteHit.note?.id, orgNote.id);
+    assert.equal(orgSiteHit.note?.documentId, 'web-site:docs.example.org');
+    assert.equal(orgSiteHit.note?.content, 'ORG domain content');
+
+    // 确认 docs.example.org.cn 未受影响
+    const cnBefore = getNoteById(db, cnOnlyNote.id)!;
+    assert.equal(cnBefore.documentId, 'web:https://docs.example.org.cn/guide');
+    assert.equal(cnBefore.content, 'CN domain only content');
+
+    // 再查 docs.example.org.cn，其自身不同子页旧笔记按既有设计迁移为 web-site:docs.example.org.cn
+    const cnSiteHit = await (
+      await app.request(
+        `/api/notes/for-document?documentId=${encodeURIComponent('web-site:docs.example.org.cn')}&sourceUrl=${encodeURIComponent('https://docs.example.org.cn/page2')}`
+      )
+    ).json() as { note: NoteItem | null };
+    assert.equal(cnSiteHit.note?.id, cnOnlyNote.id);
+    assert.equal(cnSiteHit.note?.documentId, 'web-site:docs.example.org.cn');
+    assert.equal(cnSiteHit.note?.content, 'CN domain only content');
+
+    // 再次确认 docs.example.org 内容和归属不变
+    assert.equal(getNoteById(db, orgNote.id)?.documentId, 'web-site:docs.example.org');
+    assert.equal(getNoteById(db, orgNote.id)?.content, 'ORG domain content');
+  } finally {
+    db.close();
+  }
 });
 
 test('Keyboard shortcut helpers, validation, formatting, and Settings API persistence', async () => {

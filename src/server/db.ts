@@ -997,43 +997,59 @@ export function findDocumentNote(
     .get(documentId) as Record<string, unknown> | undefined;
   if (exact) return mapNoteRow(exact);
 
-  const cleanUrl = sourceUrl?.trim();
-  if (!cleanUrl) return null;
+  const cleanUrl = sourceUrl?.trim() ?? '';
+  const targetSiteHost = documentId.startsWith('web-site:')
+    ? documentId.slice('web-site:'.length).trim().toLowerCase()
+    : '';
+  if (!cleanUrl && !targetSiteHost) return null;
 
   if (!documentId.startsWith('web:')) {
-    const legacyKeys = [`web:${cleanUrl}`];
-    let host = '';
-    try {
-      host = new URL(cleanUrl).hostname.toLowerCase();
-      if (host && documentId !== `web-site:${host}`) {
-        legacyKeys.push(`web-site:${host}`);
+    let urlHost = '';
+    if (cleanUrl) {
+      const legacyKeys = [`web:${cleanUrl}`];
+      try {
+        urlHost = new URL(cleanUrl).hostname.toLowerCase();
+        if (urlHost && documentId !== `web-site:${urlHost}`) {
+          legacyKeys.push(`web-site:${urlHost}`);
+        }
+      } catch {
+        // 忽略非法 URL
       }
-    } catch {
-      // 忽略非法 URL
+
+      for (const key of legacyKeys) {
+        const webRow = db
+          .prepare('SELECT * FROM notes WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1')
+          .get(key) as Record<string, unknown> | undefined;
+        if (webRow) {
+          const id = String(webRow.id);
+          db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
+          return getNoteById(db, id);
+        }
+      }
     }
 
-    for (const key of legacyKeys) {
-      const webRow = db
-        .prepare('SELECT * FROM notes WHERE document_id = ? ORDER BY updated_at DESC LIMIT 1')
-        .get(key) as Record<string, unknown> | undefined;
-      if (webRow) {
-        const id = String(webRow.id);
-        db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
-        return getNoteById(db, id);
-      }
-    }
-
-    if (documentId.startsWith('web-site:') && host) {
-      const escapedHost = host.replace(/[\\%_]/g, '\\$&');
-      const legacyHostRow = db
+    const resolvedSiteHost = targetSiteHost || (documentId.startsWith('web-site:') ? urlHost : '');
+    if (documentId.startsWith('web-site:') && resolvedSiteHost) {
+      const escapedHost = resolvedSiteHost.replace(/[\\%_]/g, '\\$&');
+      const candidates = db
         .prepare(
           `SELECT * FROM notes
            WHERE (document_id LIKE ? ESCAPE '\\' OR document_id LIKE ? ESCAPE '\\')
-           ORDER BY updated_at DESC LIMIT 1`
+           ORDER BY updated_at DESC`
         )
-        .get(`web:https://${escapedHost}%`, `web:http://${escapedHost}%`) as
-        | Record<string, unknown>
-        | undefined;
+        .all(`web:https://${escapedHost}%`, `web:http://${escapedHost}%`) as Array<
+        Record<string, unknown>
+      >;
+      // 严格解析 URL hostname 并全等比较，防止 docs.example.org 前缀误匹配 docs.example.org.cn
+      const legacyHostRow = candidates.find((row) => {
+        const rawDocId = String(row.document_id ?? '');
+        if (!rawDocId.startsWith('web:')) return false;
+        try {
+          return new URL(rawDocId.slice(4)).hostname.toLowerCase() === resolvedSiteHost;
+        } catch {
+          return false;
+        }
+      });
       if (legacyHostRow) {
         const id = String(legacyHostRow.id);
         db.prepare('UPDATE notes SET document_id = ? WHERE id = ?').run(documentId, id);
