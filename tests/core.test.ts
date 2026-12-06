@@ -1008,6 +1008,70 @@ test('Phase 3 bookmarks SRS migration, review queue/stats API, and Markdown/Anki
   await fs.rm(tmpDbPath, { force: true }).catch(() => {});
 });
 
+test('Anki TSV export escapes angle brackets and ampersands while preserving formatting tags and line breaks', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+
+  try {
+    addBookmark(db, {
+      kind: 'grammar',
+      keyText: 'tech-template',
+      phonetic: null,
+      verbInfo: 'std::vector<T> & Ptr<U>',
+      title: 'std::vector<T> 与 <node>',
+      content: '模板参数 vector<T> 表示泛型容器。\n关系约束：A & B < C。',
+      sentenceText: 'Use std::vector<T> inside <node> when A & B holds.\nSecond line context.',
+      documentId: 'doc-cpp',
+      documentTitle: 'C++ & ROS2 <node> Guide',
+      sentenceId: 'b1-s1',
+      note: '注意 <node> 命名与 A & B 边界\n第二行笔记',
+    });
+
+    const ankiResp = await app.request('/api/bookmarks/export?format=anki');
+    assert.equal(ankiResp.status, 200);
+    const tsv = await ankiResp.text();
+
+    const lines = tsv.split('\n');
+    assert.equal(lines[0], '#separator:tab');
+    assert.equal(lines[1], '#html:true');
+    assert.equal(lines[2], '#tags column:3');
+    assert.equal(lines.length, 4);
+
+    const fields = lines[3].split('\t');
+    assert.equal(fields.length, 3, '每条 Anki 记录必须严格包含 正面/背面/标签 3 个制表符字段');
+    const [frontHtml, backHtml, tags] = fields;
+    assert.equal(tags, 'SyntaxDesk SyntaxDesk::Grammar');
+
+    // 验证应用本身生成的外层 HTML 格式标签仍然保留
+    assert.match(frontHtml, /^<b>.*<\/b> <br><br><small>.*<\/small>$/);
+    assert.match(backHtml, /<br>/);
+
+    // 按 Anki HTML 模式解析正反面，确认所有尖括号、类型参数、& 符号与换行真实保留
+    const frontDoc = parseHTML(`<!DOCTYPE html><html><body><div>${frontHtml}</div></body></html>`).document;
+    const backDoc = parseHTML(`<!DOCTYPE html><html><body><div>${backHtml}</div></body></html>`).document;
+    const frontBold = frontDoc.querySelector('b')?.textContent ?? '';
+    const frontSmall = frontDoc.querySelector('small')?.textContent ?? '';
+    const frontBrCount = frontDoc.querySelectorAll('br').length;
+    const backVisible = backDoc.body.textContent ?? '';
+    const backBrCount = backDoc.querySelectorAll('br').length;
+
+    assert.equal(frontBold, 'std::vector<T> 与 <node>');
+    assert.equal(frontSmall, 'Use std::vector<T> inside <node> when A & B holds.Second line context.');
+    assert.equal(frontBrCount, 3, '正面应包含 2 个分隔 <br> 与例句内部的 1 个换行 <br>');
+    assert.ok(frontDoc.querySelector('small')?.innerHTML.includes('holds.<br>Second line context.'));
+
+    assert.ok(backVisible.includes('[std::vector<T> & Ptr<U>]'));
+    assert.ok(backVisible.includes('模板参数 vector<T> 表示泛型容器。'));
+    assert.ok(backVisible.includes('关系约束：A & B < C。'));
+    assert.ok(backVisible.includes('注意 <node> 命名与 A & B 边界'));
+    assert.ok(backVisible.includes('第二行笔记'));
+    assert.ok(backVisible.includes('来源：《C++ & ROS2 <node> Guide》'));
+    assert.equal(backBrCount, 5, '背面 4 行字段 + 内容与笔记各 1 个内换行应共有 5 个 <br>');
+  } finally {
+    db.close();
+  }
+});
+
 test('Notes CRUD, document/web association migration, filtering, and Markdown export APIs', async () => {
   const tmpDbPath = path.join(os.tmpdir(), `syntaxdesk-notes-test-${Date.now()}.db`);
   const db = createDatabase(tmpDbPath);

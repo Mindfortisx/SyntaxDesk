@@ -237,6 +237,14 @@ export function exportBookmarksAsMarkdown(items: BookmarkItem[]): string {
   return lines.join('\n');
 }
 
+/** 转义技术文本中的 HTML 特殊字符（&、<、>），防止 Anki 在 #html:true 模式下把尖括号解析为标签并吞掉内容。 */
+function escapeAnkiHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /** 转义 Anki TSV 字段中的制表符与换行符。 */
 function escapeAnkiField(raw: string): string {
   return raw
@@ -254,16 +262,18 @@ export function exportBookmarksAsAnkiTsv(items: BookmarkItem[]): string {
   ];
 
   for (const item of items) {
-    const frontParts = [`<b>${item.title}</b>`];
-    if (item.phonetic) frontParts.push(`<span style="color:#666">${item.phonetic}</span>`);
+    const frontParts = [`<b>${escapeAnkiHtml(item.title)}</b>`];
+    if (item.phonetic) {
+      frontParts.push(`<span style="color:#666">${escapeAnkiHtml(item.phonetic)}</span>`);
+    }
     if (item.sentenceText) {
-      frontParts.push(`<br><br><small>${item.sentenceText}</small>`);
+      frontParts.push(`<br><br><small>${escapeAnkiHtml(item.sentenceText)}</small>`);
     }
 
-    const backParts = [item.content];
-    if (item.verbInfo) backParts.unshift(`[${item.verbInfo}]`);
-    if (item.note) backParts.push(`笔记：${item.note}`);
-    backParts.push(`来源：《${item.documentTitle}》`);
+    const backParts = [escapeAnkiHtml(item.content)];
+    if (item.verbInfo) backParts.unshift(`[${escapeAnkiHtml(item.verbInfo)}]`);
+    if (item.note) backParts.push(`笔记：${escapeAnkiHtml(item.note)}`);
+    backParts.push(`来源：《${escapeAnkiHtml(item.documentTitle)}》`);
 
     const tag = item.kind === 'word' ? 'SyntaxDesk SyntaxDesk::Word' : 'SyntaxDesk SyntaxDesk::Grammar';
     rows.push(
