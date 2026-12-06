@@ -272,6 +272,7 @@ export function importBackup(options: {
   inputFilePath?: string;
   passphrase?: string;
   onBeforeReplace?: () => void;
+  moveFile?: (src: string, dest: string) => void;
   replaceFile?: (src: string, dest: string) => void;
 }): BackupImportResult {
   let payload: Buffer;
@@ -320,31 +321,42 @@ export function importBackup(options: {
 
     options.onBeforeReplace?.();
 
-    // 先将原库及其 WAL/SHM 移至同目录临时保留位而非直接删除，替换失败时可完整无损恢复
-    const movedSuffixes: string[] = [];
-    for (const suffix of ['', '-wal', '-shm']) {
-      const originFile = `${options.dbPath}${suffix}`;
-      if (fs.existsSync(originFile)) {
-        fs.renameSync(originFile, `${liveBackupPath}${suffix}`);
-        movedSuffixes.push(suffix);
-      }
-    }
-
+    // 将原库及 WAL/SHM 迁出与新库替换纳入同一事务级回滚保护，任一步骤失败都按逆序无损迁回原文件
+    const doMove = options.moveFile ?? ((src: string, dest: string) => fs.renameSync(src, dest));
     const doReplace = options.replaceFile ?? ((src: string, dest: string) => fs.renameSync(src, dest));
+    const movedSuffixes: string[] = [];
+    const hadOriginMain = fs.existsSync(options.dbPath);
+    let enteredReplace = false;
+
     try {
+      for (const suffix of ['', '-wal', '-shm']) {
+        const originFile = `${options.dbPath}${suffix}`;
+        if (fs.existsSync(originFile)) {
+          doMove(originFile, `${liveBackupPath}${suffix}`);
+          movedSuffixes.push(suffix);
+        }
+      }
+
+      enteredReplace = true;
       doReplace(stagedPath, options.dbPath);
       ensureSecureFile(options.dbPath);
       cleanupSidecarsOnly(options.dbPath);
-    } catch (replaceErr) {
-      // 替换阶段失败：清理半成品目标文件，并按逆序将原库完整迁回原位
-      removeDbWithSidecars(options.dbPath);
-      for (const suffix of movedSuffixes) {
+    } catch (swapErr) {
+      // 若新库之前并不存在原库而 replace 阶段留下了半成品，仅清理该半成品；绝不删除未迁出的原库 WAL/SHM
+      if (enteredReplace && !hadOriginMain && fs.existsSync(options.dbPath)) {
+        fs.rmSync(options.dbPath, { force: true });
+      }
+      for (const suffix of [...movedSuffixes].reverse()) {
+        const targetFile = `${options.dbPath}${suffix}`;
         const bakFile = `${liveBackupPath}${suffix}`;
         if (fs.existsSync(bakFile)) {
-          fs.renameSync(bakFile, `${options.dbPath}${suffix}`);
+          if (fs.existsSync(targetFile)) {
+            fs.rmSync(targetFile, { force: true });
+          }
+          fs.renameSync(bakFile, targetFile);
         }
       }
-      throw replaceErr;
+      throw swapErr;
     }
 
     removeDbWithSidecars(liveBackupPath);

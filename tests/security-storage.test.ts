@@ -14,6 +14,7 @@ import {
   getSettings,
   insertDocument,
   listDocuments,
+  listNotes,
   saveReadingSession,
   saveSettings,
 } from '../src/server/db.js';
@@ -590,6 +591,143 @@ test('备份恢复写盘失败时自动完整回滚，原数据库文件与数�
     dstDb?.close();
     cleanSrc();
     cleanDst();
+  }
+});
+
+test('WAL 活跃存在时，移动主库/-wal/-shm 或替换阶段任一步骤失败均完整回滚，且正常恢复可顺利生效', () => {
+  const { dir: srcDir, cleanup: cleanSrc } = makeTempDir('sd-bak-wal-src-');
+  const srcDb = createDatabase(path.join(srcDir, 'source.db'));
+
+  try {
+    createNote(srcDb, {
+      title: 'Incoming Restored Backup Note',
+      content: 'Content from restored backup package',
+    });
+    const exported = exportBackup(srcDb, { encrypted: false });
+
+    const failureStages = ['main', 'wal', 'shm', 'replace'] as const;
+    for (const failStage of failureStages) {
+      const { dir: dstDir, cleanup: cleanDst } = makeTempDir(`sd-bak-stage-${failStage}-`);
+      const dstDbPath = path.join(dstDir, 'syntaxdesk.db');
+      let dstDb: DatabaseSync | null = createDatabase(dstDbPath);
+      let secondConn: DatabaseSync | null = null;
+
+      try {
+        // 保留第二个连接并开启只读事务以钳住 WAL，写入测试笔记确保 -wal 与 -shm 在恢复前真实存在
+        secondConn = new DatabaseSync(dstDbPath);
+        secondConn.exec('BEGIN; SELECT count(*) FROM documents;');
+
+        createNote(dstDb, {
+          title: 'Committed Live Note In WAL',
+          content: `Committed note preserved across ${failStage} failure`,
+        });
+
+        assert.equal(fs.existsSync(`${dstDbPath}-wal`), true, `${failStage}: 恢复前应存在 -wal 文件`);
+        assert.equal(fs.existsSync(`${dstDbPath}-shm`), true, `${failStage}: 恢复前应存在 -shm 文件`);
+
+        assert.throws(() => {
+          importBackup({
+            currentDb: dstDb,
+            dbPath: dstDbPath,
+            dataDir: dstDir,
+            inputBuffer: exported.buffer,
+            onBeforeReplace: () => {
+              // 故意保留 secondConn 处于打开状态，使 -wal / -shm 在恢复期间真实存在
+              dstDb?.close();
+              dstDb = null;
+            },
+            moveFile: (src, dest) => {
+              if (failStage === 'main' && src === dstDbPath) {
+                throw new Error('simulated move main failure');
+              }
+              if (failStage === 'wal' && src === `${dstDbPath}-wal`) {
+                throw new Error('simulated move wal failure');
+              }
+              if (failStage === 'shm' && src === `${dstDbPath}-shm`) {
+                throw new Error('simulated move shm failure');
+              }
+              fs.renameSync(src, dest);
+            },
+            replaceFile: (src, dest) => {
+              if (failStage === 'replace') {
+                // 模拟替换中途已创建不完整目标文件后失败
+                fs.writeFileSync(dest, Buffer.from('corrupt-partial'));
+                throw new Error('simulated replace failure');
+              }
+              fs.renameSync(src, dest);
+            },
+          });
+        });
+
+        // 先结束伴随只读连接，再校验正常路径下的主库可打开、完整且数据不丢
+        secondConn?.close();
+        secondConn = null;
+        assert.equal(fs.existsSync(dstDbPath), true, `${failStage}: 失败后正常路径下主库必须存在`);
+        const reopened = createDatabase(dstDbPath);
+        try {
+          const integrity = reopened.prepare('PRAGMA integrity_check').get() as {
+            integrity_check: string;
+          };
+          assert.equal(integrity.integrity_check, 'ok', `${failStage}: 回滚后 SQLite 完整性校验必须通过`);
+          const notes = listNotes(reopened);
+          assert.ok(
+            notes.some((n) => n.title === 'Committed Live Note In WAL'),
+            `${failStage}: 回滚后原库已提交测试笔记必须可读`
+          );
+        } finally {
+          reopened.close();
+        }
+
+        const leftovers = fs
+          .readdirSync(dstDir)
+          .filter((name) => name.startsWith('.syntaxdesk-import-') || name.startsWith('.syntaxdesk-live-bak-'));
+        assert.equal(leftovers.length, 0, `${failStage}: 不得残留暂存或回滚备份文件`);
+      } finally {
+        secondConn?.close();
+        dstDb?.close();
+        cleanDst();
+      }
+    }
+
+    // 正常恢复路径验收：无故障注入时新库顺利替换生效且完整性通过
+    const { dir: okDir, cleanup: cleanOk } = makeTempDir('sd-bak-ok-');
+    const okDbPath = path.join(okDir, 'syntaxdesk.db');
+    let okDb: DatabaseSync | null = createDatabase(okDbPath);
+    try {
+      createNote(okDb, { title: 'Old Live Note', content: 'old' });
+      const res = importBackup({
+        currentDb: okDb,
+        dbPath: okDbPath,
+        dataDir: okDir,
+        inputBuffer: exported.buffer,
+        onBeforeReplace: () => {
+          okDb?.close();
+          okDb = null;
+        },
+      });
+      assert.equal(res.ok, true);
+      assert.ok(res.rollbackFileName.startsWith('pre-import-'));
+      assert.equal(fs.existsSync(okDbPath), true);
+
+      const reopenedOk = createDatabase(okDbPath);
+      try {
+        const integrity = reopenedOk.prepare('PRAGMA integrity_check').get() as {
+          integrity_check: string;
+        };
+        assert.equal(integrity.integrity_check, 'ok');
+        const notes = listNotes(reopenedOk);
+        assert.ok(notes.some((n) => n.title === 'Incoming Restored Backup Note'));
+        assert.equal(notes.some((n) => n.title === 'Old Live Note'), false);
+      } finally {
+        reopenedOk.close();
+      }
+    } finally {
+      okDb?.close();
+      cleanOk();
+    }
+  } finally {
+    srcDb.close();
+    cleanSrc();
   }
 });
 
