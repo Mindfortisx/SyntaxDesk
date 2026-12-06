@@ -20,9 +20,11 @@ import type { NoteItem } from '../../shared/types.js';
 import { api } from '../api.js';
 import { useMarkdownSplitSync } from '../hooks/useMarkdownSplitSync.js';
 import {
+  createNoteDraftCoordinator,
   extractMarkdownExcerpt,
   renderSafeMarkdownWithLines,
-  shouldPreserveDirtyNoteDraft,
+  type NoteDraftCoordinatorState,
+  type NoteDraftSnapshot,
 } from '../utils/markdown.js';
 
 interface NotesLibraryViewProps {
@@ -33,15 +35,6 @@ interface NotesLibraryViewProps {
 
 type ScopeFilter = 'all' | 'doc' | 'standalone';
 type ViewMode = 'edit' | 'split' | 'preview';
-type SaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
-
-interface DraftSnapshot {
-  id: string;
-  title: string;
-  content: string;
-  tags: string[];
-  dirty: boolean;
-}
 
 /** 将 ISO 时间戳截取格式化为分钟级列表展示标签。 */
 function formatDateLabel(iso: string): string {
@@ -54,22 +47,13 @@ export function NotesLibraryView({
   onJumpToSource,
   onOpenWebUrl,
 }: NotesLibraryViewProps) {
-  const [notes, setNotes] = useState<NoteItem[]>([]);
-  const [loading, setLoading] = useState(true);
   const [scope, setScope] = useState<ScopeFilter>('all');
   const [queryInput, setQueryInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
-
-  const [selectedId, setSelectedId] = useState<string | null>(initialNoteId ?? null);
-  const [draftTitle, setDraftTitle] = useState('');
-  const [draftContent, setDraftContent] = useState('');
-  const [draftTags, setDraftTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
 
   const [viewMode, setViewMode] = useState<ViewMode>('split');
   const [isCompactSplit, setIsCompactSplit] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -78,8 +62,44 @@ export function NotesLibraryView({
   const splitWrapperRef = useRef<HTMLDivElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
-  const draftRef = useRef<DraftSnapshot | null>(null);
-  const fetchSeqRef = useRef(0);
+  const [, setStateTick] = useState(0);
+
+  /** 初始化与笔记库视图生命周期绑定的草稿保存协调器。 */
+  const coordinatorRef = useRef<ReturnType<typeof createNoteDraftCoordinator> | null>(null);
+  if (!coordinatorRef.current) {
+    coordinatorRef.current = createNoteDraftCoordinator({
+      initialSelectedId: initialNoteId ?? null,
+      isMounted: () => mountedRef.current,
+      listNotes: (params) => api.listNotes(params),
+      updateNote: async (id, input, options) => {
+        if (options?.keepalive) {
+          const res = await fetch(`/api/notes/${encodeURIComponent(id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(input),
+            keepalive: true,
+          });
+          if (!res.ok) {
+            const payload = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new Error(payload.error || `保存失败（HTTP ${res.status}）`);
+          }
+          return (await res.json()) as { note: NoteItem };
+        }
+        return api.updateNote(id, input);
+      },
+      onStateChange: (_next: NoteDraftCoordinatorState) => {
+        if (mountedRef.current) {
+          setStateTick((t) => t + 1);
+        }
+      },
+    });
+  }
+  const coordinator = coordinatorRef.current;
+  const viewState = coordinator.getState();
+  const { notes, loading, selectedId, selectedNote, draft, saveStatus, saveError } = viewState;
+  const draftTitle = draft?.title ?? '';
+  const draftContent = draft?.content ?? '';
+  const draftTags = draft?.tags ?? [];
 
   useEffect(() => {
     mountedRef.current = true;
@@ -115,101 +135,16 @@ export function NotesLibraryView({
     return () => window.clearTimeout(timer);
   }, [queryInput]);
 
-  /** 将选中的笔记数据加载至右侧编辑区状态。 */
-  const loadDraftIntoState = useCallback((note: NoteItem | null) => {
-    if (!note) {
-      draftRef.current = null;
-      setDraftTitle('');
-      setDraftContent('');
-      setDraftTags([]);
-      setSaveStatus('idle');
-      setSaveError(null);
-      return;
-    }
-    draftRef.current = {
-      id: note.id,
-      title: note.title,
-      content: note.content,
-      tags: note.tags,
-      dirty: false,
-    };
-    setDraftTitle(note.title);
-    setDraftContent(note.content);
-    setDraftTags(note.tags);
-    setSaveStatus('saved');
-    setSaveError(null);
-  }, []);
-
-  /** 持久化右侧正在编辑的笔记草稿内容与标签。 */
-  const persistDraft = useCallback(async (snap: DraftSnapshot, keepalive = false) => {
-    if (!snap.dirty) return;
-    /** 校验当前编辑草稿是否仍对应待保存的笔记 ID。 */
-    const isCurrent = () => mountedRef.current && draftRef.current?.id === snap.id;
-
-    if (isCurrent()) {
-      setSaveStatus('saving');
-      setSaveError(null);
-    }
-
-    try {
-      let updated: NoteItem | null = null;
-      if (keepalive) {
-        const res = await fetch(`/api/notes/${encodeURIComponent(snap.id)}`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            title: snap.title,
-            content: snap.content,
-            tags: snap.tags,
-          }),
-          keepalive: true,
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { note: NoteItem };
-          updated = data.note;
-        }
-      } else {
-        const res = await api.updateNote(snap.id, {
-          title: snap.title,
-          content: snap.content,
-          tags: snap.tags,
-        });
-        updated = res.note;
-      }
-
-      if (mountedRef.current && updated) {
-        setNotes((prev) => prev.map((n) => (n.id === updated.id ? updated : n)));
-      }
-      if (isCurrent() && draftRef.current) {
-        if (
-          draftRef.current.title === snap.title &&
-          draftRef.current.content === snap.content &&
-          JSON.stringify(draftRef.current.tags) === JSON.stringify(snap.tags)
-        ) {
-          draftRef.current.dirty = false;
-          setSaveStatus('saved');
-        }
-      }
-    } catch (err) {
-      if (isCurrent()) {
-        setSaveStatus('error');
-        setSaveError(err instanceof Error ? err.message : '保存失败');
-      }
-    }
-  }, []);
-
+  /** 立即清理待执行防抖定时器并冲刷未落库草稿，返回是否成功落库。 */
   const flushPendingSave = useCallback(
-    async (keepalive = false) => {
+    async (keepalive = false): Promise<boolean> => {
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      const snap = draftRef.current;
-      if (snap?.dirty) {
-        await persistDraft({ ...snap, tags: [...snap.tags] }, keepalive);
-      }
+      return coordinator.flushSave(keepalive);
     },
-    [persistDraft]
+    [coordinator]
   );
 
   /** 防抖调度全局笔记编辑区 600ms 后的自动保存任务。 */
@@ -217,43 +152,23 @@ export function NotesLibraryView({
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
-      const snap = draftRef.current;
-      if (snap?.dirty) {
-        void persistDraft({ ...snap, tags: [...snap.tags] });
-      }
+      void coordinator.flushSave();
     }, 600);
-  }, [persistDraft]);
+  }, [coordinator]);
 
   const fetchNotes = useCallback(
     async (preferredId?: string | null) => {
-      const seq = ++fetchSeqRef.current;
-      setLoading(true);
-      try {
-        // 搜索防抖（200ms）或切换分类前先把未落库的草稿保存完，防止刷新列表覆盖编辑内容
-        await flushPendingSave();
-        const { notes: fetched } = await api.listNotes({
-          scope,
-          q: debouncedQuery || undefined,
-        });
-        if (!mountedRef.current || fetchSeqRef.current !== seq) return;
-        setNotes(fetched);
-
-        setSelectedId((prevId) => {
-          const targetId = preferredId !== undefined ? preferredId : prevId;
-          const hit = targetId ? fetched.find((n) => n.id === targetId) : undefined;
-          const chosen = hit ?? fetched[0] ?? null;
-          if (!shouldPreserveDirtyNoteDraft(draftRef.current, chosen?.id ?? null)) {
-            loadDraftIntoState(chosen);
-          }
-          return chosen?.id ?? null;
-        });
-      } finally {
-        if (mountedRef.current && fetchSeqRef.current === seq) {
-          setLoading(false);
-        }
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
       }
+      await coordinator.refreshNotes({
+        scope,
+        query: debouncedQuery || undefined,
+        preferredId,
+      });
     },
-    [scope, debouncedQuery, flushPendingSave, loadDraftIntoState]
+    [coordinator, scope, debouncedQuery]
   );
 
   useEffect(() => {
@@ -266,33 +181,33 @@ export function NotesLibraryView({
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      const snap = draftRef.current;
+      const snap = coordinator.getState().draft;
       if (snap?.dirty) {
-        void persistDraft({ ...snap, tags: [...snap.tags] }, true);
+        void coordinator.persistSnapshot(snap, true);
       }
     };
-  }, [persistDraft]);
+  }, [coordinator]);
 
-  const selectedNote = useMemo(
-    () => notes.find((n) => n.id === selectedId) ?? null,
-    [notes, selectedId]
-  );
-
-  /** 切换选中笔记前先将上一篇未保存草稿落库。 */
+  /** 切换选中笔记前先将上一篇未保存草稿落库；保存失败时阻止切换以保护草稿。 */
   const handleSelectNote = async (note: NoteItem) => {
     if (note.id === selectedId) return;
-    await flushPendingSave();
-    setConfirmDeleteId(null);
-    setSelectedId(note.id);
-    loadDraftIntoState(note);
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const switched = await coordinator.selectNote(note);
+    if (switched) {
+      setConfirmDeleteId(null);
+    }
   };
 
-  /** 新建一篇独立自由笔记并聚焦右侧正文编辑框。 */
+  /** 新建一篇独立自由笔记并聚焦右侧正文编辑框（当前有保存失败草稿时阻止丢稿切换）。 */
   const handleCreateStandaloneNote = async () => {
     if (creating) return;
     setCreating(true);
     try {
-      await flushPendingSave();
+      const savedOk = await flushPendingSave();
+      if (!savedOk) return;
       const { note } = await api.createNote({
         title: '新建学习笔记',
         content: '',
@@ -301,9 +216,7 @@ export function NotesLibraryView({
       setScope('all');
       setQueryInput('');
       setDebouncedQuery('');
-      setNotes((prev) => [note, ...prev]);
-      setSelectedId(note.id);
-      loadDraftIntoState(note);
+      coordinator.applyCreatedNote(note);
       window.requestAnimationFrame(() => {
         editorRef.current?.focus();
       });
@@ -313,29 +226,15 @@ export function NotesLibraryView({
   };
 
   /** 局部更新笔记草稿的标题、正文或标签并调度防抖自动保存。 */
-  const updateDraftFields = (partial: Partial<Pick<DraftSnapshot, 'title' | 'content' | 'tags'>>) => {
-    if (!draftRef.current) return;
-    if (partial.title !== undefined) {
-      draftRef.current.title = partial.title;
-      setDraftTitle(partial.title);
-    }
-    if (partial.content !== undefined) {
-      draftRef.current.content = partial.content;
-      setDraftContent(partial.content);
-    }
-    if (partial.tags !== undefined) {
-      draftRef.current.tags = partial.tags;
-      setDraftTags(partial.tags);
-    }
-    draftRef.current.dirty = true;
-    setSaveStatus('dirty');
+  const updateDraftFields = (partial: Partial<Pick<NoteDraftSnapshot, 'title' | 'content' | 'tags'>>) => {
+    coordinator.updateDraftFields(partial);
     scheduleSave();
   };
 
   /** 为当前笔记添加一个去重后的自定义标签。 */
   const handleAddTag = () => {
     const clean = tagInput.trim();
-    if (!clean || !draftRef.current) return;
+    if (!clean || !draft) return;
     if (draftTags.some((t) => t.toLowerCase() === clean.toLowerCase())) {
       setTagInput('');
       return;
@@ -360,17 +259,14 @@ export function NotesLibraryView({
     await api.deleteNote(id);
     if (!mountedRef.current) return;
     setConfirmDeleteId(null);
-    const remaining = notes.filter((n) => n.id !== id);
-    setNotes(remaining);
-    const next = remaining[0] ?? null;
-    setSelectedId(next?.id ?? null);
-    loadDraftIntoState(next);
+    coordinator.applyDeletedNote(id);
   };
 
   /** 将当前选中的单篇笔记导出为 .md 文件。 */
   const handleExportSingle = async () => {
     if (!selectedNote) return;
-    await flushPendingSave();
+    const savedOk = await flushPendingSave();
+    if (!savedOk) return;
     await api.exportNotes({
       id: selectedNote.id,
       filenameHint: draftTitle || selectedNote.title,
@@ -379,7 +275,8 @@ export function NotesLibraryView({
 
   /** 将当前筛选范围下的全部笔记合并导出为 .md 文件。 */
   const handleExportAll = async () => {
-    await flushPendingSave();
+    const savedOk = await flushPendingSave();
+    if (!savedOk) return;
     await api.exportNotes({
       scope,
       q: debouncedQuery || undefined,
@@ -394,7 +291,8 @@ export function NotesLibraryView({
     content: draftContent,
     enabled: Boolean(selectedNote) && viewMode === 'split',
     onNavigateWebUrl: async (url) => {
-      await flushPendingSave();
+      const savedOk = await flushPendingSave();
+      if (!savedOk) return;
       onOpenWebUrl?.(url);
     },
   });
@@ -592,8 +490,15 @@ export function NotesLibraryView({
                   ) : saveStatus === 'dirty' ? (
                     <span className="text-[11px] text-amber-700">待保存</span>
                   ) : saveStatus === 'error' ? (
-                    <span className="text-[11px] text-rose-600" title={saveError ?? undefined}>
-                      保存失败
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-rose-600" title={saveError ?? undefined}>
+                      <span>{saveError ? `保存失败：${saveError}` : '保存失败'}</span>
+                      <button
+                        type="button"
+                        onClick={() => void flushPendingSave()}
+                        className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700 hover:bg-rose-100"
+                      >
+                        重试保存
+                      </button>
                     </span>
                   ) : null}
 
@@ -640,7 +545,8 @@ export function NotesLibraryView({
                     <button
                       type="button"
                       onClick={async () => {
-                        await flushPendingSave();
+                        const savedOk = await flushPendingSave();
+                        if (!savedOk) return;
                         onJumpToSource(selectedNote);
                       }}
                       className="flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100"

@@ -73,12 +73,14 @@ import {
   setNotesDockMode,
 } from '../src/shared/workbenchLayout.js';
 import {
+  createNoteDraftCoordinator,
   extractNoteSiteKey,
   insertWebPageMarkerAtCursor,
   renderSafeMarkdownWithLines,
   shouldPreserveDirtyNoteDraft,
   upsertWebPageMarker,
 } from '../src/client/utils/markdown.js';
+import type { NoteItem, NoteUpdateInput } from '../src/shared/types.js';
 import { LLM_PRESETS, applyLlmPresetToForm } from '../src/client/constants/llmPresets.js';
 import { computeSm2NextState } from '../src/shared/srsMath.js';
 import {
@@ -1790,9 +1792,119 @@ test('POST /api/ocr/region validates request payloads and error handling', async
 test('shouldPreserveDirtyNoteDraft protects active unsaved edits from search refresh overwrite', () => {
   assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, 'note-1'), true);
   assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: false }, 'note-1'), false);
-  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, 'note-2'), false);
-  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, null), false);
+  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, 'note-2'), true);
+  assert.equal(shouldPreserveDirtyNoteDraft({ id: 'note-1', dirty: true }, null), true);
   assert.equal(shouldPreserveDirtyNoteDraft(null, 'note-1'), false);
+});
+
+test('NotesLibrary draft coordinator preserves title/content edits across save failure, search B, manual switch, and retry', async () => {
+  const db = createDatabase(':memory:');
+  const app = createApp(db);
+
+  try {
+    const createA = await app.request('/api/notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Alpha Note Original', content: 'Alpha initial body' }),
+    });
+    const createB = await app.request('/api/notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Beta Target Note', content: 'UniqueKeywordBeta only' }),
+    });
+    const noteA = ((await createA.json()) as { note: NoteItem }).note;
+    const noteB = ((await createB.json()) as { note: NoteItem }).note;
+
+    let failUpdate = false;
+    const listFromServer = async (params?: { scope?: string; q?: string }) => {
+      const sp = new URLSearchParams();
+      if (params?.scope) sp.set('scope', params.scope);
+      if (params?.q) sp.set('q', params.q);
+      const res = await app.request(`/api/notes${sp.toString() ? `?${sp.toString()}` : ''}`);
+      return (await res.json()) as { notes: NoteItem[] };
+    };
+    const updateOnServer = async (id: string, input: NoteUpdateInput) => {
+      if (failUpdate) {
+        throw new Error('模拟网络中断导致保存失败');
+      }
+      const res = await app.request(`/api/notes/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(input),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as { note: NoteItem };
+    };
+
+    const coordinator = createNoteDraftCoordinator({
+      initialSelectedId: noteA.id,
+      listNotes: listFromServer,
+      updateNote: updateOnServer,
+    });
+
+    await coordinator.refreshNotes({ preferredId: noteA.id });
+    assert.equal(coordinator.getState().selectedId, noteA.id);
+
+    // 1) 保存成功场景：编辑标题与正文后立即搜索仅匹配 B，应自动冲刷落库后再切向 B
+    coordinator.updateDraftFields({
+      title: 'Alpha Note Step1',
+      content: 'Alpha edited body step1',
+    });
+    await coordinator.refreshNotes({ query: 'UniqueKeywordBeta' });
+    assert.equal(coordinator.getState().selectedId, noteB.id);
+    assert.equal(coordinator.getState().draft?.title, 'Beta Target Note');
+
+    // 重新打开 A 能读到刚刚保存的全部标题与正文修改
+    await coordinator.refreshNotes({ preferredId: noteA.id });
+    assert.equal(coordinator.getState().selectedId, noteA.id);
+    assert.equal(coordinator.getState().draft?.title, 'Alpha Note Step1');
+    assert.equal(coordinator.getState().draft?.content, 'Alpha edited body step1');
+
+    // 2) 保存失败场景：编辑标题与正文 -> 模拟 PUT 失败 -> 立即搜索仅匹配 B
+    failUpdate = true;
+    coordinator.updateDraftFields({
+      title: 'Alpha Unsaved Title',
+      content: 'Alpha Unsaved Body Content',
+    });
+    await coordinator.refreshNotes({ query: 'UniqueKeywordBeta' });
+
+    const afterFailedSearch = coordinator.getState();
+    assert.deepEqual(
+      afterFailedSearch.notes.map((n) => n.id),
+      [noteB.id],
+      '左侧列表已更新为仅匹配 B 的搜索结果'
+    );
+    assert.equal(afterFailedSearch.selectedId, noteA.id, '保存失败时右侧必须停留在笔记 A');
+    assert.ok(afterFailedSearch.selectedNote, '通过滞留锚点仍应渲染笔记 A 编辑器');
+    assert.equal(afterFailedSearch.draft?.title, 'Alpha Unsaved Title');
+    assert.equal(afterFailedSearch.draft?.content, 'Alpha Unsaved Body Content');
+    assert.equal(afterFailedSearch.saveStatus, 'error');
+    assert.match(afterFailedSearch.saveError ?? '', /保存失败/);
+
+    // 手动点击切换到 B 也必须被拦截，草稿不丢失
+    const manualSwitched = await coordinator.selectNote(noteB);
+    assert.equal(manualSwitched, false);
+    assert.equal(coordinator.getState().selectedId, noteA.id);
+    assert.equal(coordinator.getState().draft?.title, 'Alpha Unsaved Title');
+    assert.equal(coordinator.getState().draft?.content, 'Alpha Unsaved Body Content');
+
+    // 3) 重试保存恢复成功，并切换列表后重新打开 A 读回全部修改
+    failUpdate = false;
+    const retriedOk = await coordinator.flushSave();
+    assert.equal(retriedOk, true);
+    assert.equal(coordinator.getState().saveStatus, 'saved');
+    assert.equal(coordinator.getState().draft?.dirty, false);
+
+    assert.equal(await coordinator.selectNote(noteB), true);
+    assert.equal(coordinator.getState().selectedId, noteB.id);
+
+    await coordinator.refreshNotes({ preferredId: noteA.id });
+    assert.equal(coordinator.getState().selectedId, noteA.id);
+    assert.equal(coordinator.getState().draft?.title, 'Alpha Unsaved Title');
+    assert.equal(coordinator.getState().draft?.content, 'Alpha Unsaved Body Content');
+  } finally {
+    db.close();
+  }
 });
 
 test('applyLlmPresetToForm clears old OpenAI-compatible API key when switching provider presets', () => {

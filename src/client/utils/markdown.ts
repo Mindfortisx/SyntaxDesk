@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import type { SentenceGrammar } from '../../shared/types.js';
+import type { NoteItem, NoteUpdateInput, SentenceGrammar } from '../../shared/types.js';
 
 const FORBIDDEN_TAGS =
   'script, style, iframe, object, embed, form, input, button, textarea, select, link, meta, base, svg, math';
@@ -343,10 +343,279 @@ export function extractMarkdownExcerpt(md: string, maxLen = 90): string {
   return plain.length > maxLen ? `${plain.slice(0, maxLen)}...` : plain;
 }
 
-/** 判断笔记列表刷新时是否应保留当前未保存草稿，避免搜索防抖先返回覆盖修改。 */
+/** 判断笔记列表刷新或切换时是否应保留当前未保存草稿（任意脏草稿均不可被新列表或失败切换覆盖）。 */
 export function shouldPreserveDirtyNoteDraft(
   currentDraft: { id: string; dirty: boolean } | null,
-  nextNoteId: string | null
+  _nextNoteId?: string | null
 ): boolean {
-  return Boolean(currentDraft && currentDraft.dirty && nextNoteId && currentDraft.id === nextNoteId);
+  return Boolean(currentDraft && currentDraft.dirty);
+}
+
+export type NoteDraftSaveStatus = 'idle' | 'dirty' | 'saving' | 'saved' | 'error';
+
+export interface NoteDraftSnapshot {
+  id: string;
+  title: string;
+  content: string;
+  tags: string[];
+  dirty: boolean;
+}
+
+export interface NoteDraftCoordinatorState {
+  notes: NoteItem[];
+  loading: boolean;
+  selectedId: string | null;
+  retainedNote: NoteItem | null;
+  selectedNote: NoteItem | null;
+  draft: NoteDraftSnapshot | null;
+  saveStatus: NoteDraftSaveStatus;
+  saveError: string | null;
+}
+
+/** 结合当前列表与滞留锚点解析右侧正在编辑的笔记对象，避免保存失败搜索将其隐藏时卸载编辑区。 */
+export function resolveSelectedNoteItem(
+  notes: NoteItem[],
+  selectedId: string | null,
+  retainedNote: NoteItem | null
+): NoteItem | null {
+  if (!selectedId) return null;
+  const hit = notes.find((n) => n.id === selectedId);
+  if (hit) return hit;
+  return retainedNote && retainedNote.id === selectedId ? retainedNote : null;
+}
+
+export type NoteDraftScopeFilter = 'all' | 'doc' | 'standalone';
+
+/** 创建笔记库草稿保存与搜索/切换协调器：确保自动或强制保存失败时不覆盖未落库草稿且阻止丢稿切换。 */
+export function createNoteDraftCoordinator(deps: {
+  listNotes: (params?: { scope?: NoteDraftScopeFilter; q?: string }) => Promise<{ notes: NoteItem[] }>;
+  updateNote: (
+    id: string,
+    input: NoteUpdateInput,
+    options?: { keepalive?: boolean }
+  ) => Promise<{ note: NoteItem }>;
+  initialSelectedId?: string | null;
+  isMounted?: () => boolean;
+  onStateChange?: (state: NoteDraftCoordinatorState) => void;
+}) {
+  let notes: NoteItem[] = [];
+  let loading = true;
+  let selectedId: string | null = deps.initialSelectedId ?? null;
+  let retainedNote: NoteItem | null = null;
+  let draft: NoteDraftSnapshot | null = null;
+  let saveStatus: NoteDraftSaveStatus = 'idle';
+  let saveError: string | null = null;
+  let fetchSeq = 0;
+
+  /** 读取当前笔记协调器的完整只读状态快照。 */
+  const getState = (): NoteDraftCoordinatorState => ({
+    notes,
+    loading,
+    selectedId,
+    retainedNote,
+    selectedNote: resolveSelectedNoteItem(notes, selectedId, retainedNote),
+    draft: draft ? { ...draft, tags: [...draft.tags] } : null,
+    saveStatus,
+    saveError,
+  });
+
+  /** 触发状态变更通知回调。 */
+  const emit = () => {
+    deps.onStateChange?.(getState());
+  };
+
+  /** 检查宿主是否仍处于挂载状态。 */
+  const mounted = () => (deps.isMounted ? deps.isMounted() : true);
+
+  /** 将指定笔记加载为当前编辑草稿（清空脏标记与错误状态）。 */
+  const loadNote = (note: NoteItem | null) => {
+    if (!note) {
+      selectedId = null;
+      retainedNote = null;
+      draft = null;
+      saveStatus = 'idle';
+      saveError = null;
+      return;
+    }
+    selectedId = note.id;
+    retainedNote = note;
+    draft = {
+      id: note.id,
+      title: note.title,
+      content: note.content,
+      tags: [...note.tags],
+      dirty: false,
+    };
+    saveStatus = 'saved';
+    saveError = null;
+  };
+
+  /** 将指定草稿快照提交至后端保存，返回是否成功落库。 */
+  const persistSnapshot = async (
+    snap: NoteDraftSnapshot,
+    keepalive = false
+  ): Promise<boolean> => {
+    if (!snap.dirty) return true;
+    /** 校验当前编辑草稿是否仍对应本次待保存笔记。 */
+    const isCurrent = () => mounted() && draft?.id === snap.id;
+
+    if (isCurrent()) {
+      saveStatus = 'saving';
+      saveError = null;
+      emit();
+    }
+
+    try {
+      const res = await deps.updateNote(
+        snap.id,
+        {
+          title: snap.title,
+          content: snap.content,
+          tags: snap.tags,
+        },
+        keepalive ? { keepalive: true } : undefined
+      );
+      const updated = res.note;
+      if (mounted()) {
+        notes = notes.map((n) => (n.id === updated.id ? updated : n));
+        if (retainedNote?.id === updated.id) {
+          retainedNote = updated;
+        }
+      }
+      if (isCurrent() && draft) {
+        if (
+          draft.title === snap.title &&
+          draft.content === snap.content &&
+          JSON.stringify(draft.tags) === JSON.stringify(snap.tags)
+        ) {
+          draft.dirty = false;
+          saveStatus = 'saved';
+          saveError = null;
+        } else {
+          draft.dirty = true;
+          saveStatus = 'dirty';
+        }
+        emit();
+      } else if (mounted()) {
+        emit();
+      }
+      return true;
+    } catch (err) {
+      if (isCurrent()) {
+        saveStatus = 'error';
+        saveError = err instanceof Error ? err.message : '保存失败';
+        emit();
+      }
+      return false;
+    }
+  };
+
+  /** 立即冲刷当前未保存草稿（最多补存一次并发新编辑），全部落库返回 true，失败返回 false。 */
+  const flushSave = async (keepalive = false): Promise<boolean> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!draft?.dirty) return true;
+      const snap: NoteDraftSnapshot = { ...draft, tags: [...draft.tags] };
+      const ok = await persistSnapshot(snap, keepalive);
+      if (!ok) return false;
+      if (!draft?.dirty) return true;
+    }
+    return !draft?.dirty;
+  };
+
+  /** 局部更新当前编辑草稿并标记为待保存。 */
+  const updateDraftFields = (
+    partial: Partial<Pick<NoteDraftSnapshot, 'title' | 'content' | 'tags'>>
+  ) => {
+    if (!draft) return;
+    if (partial.title !== undefined) draft.title = partial.title;
+    if (partial.content !== undefined) draft.content = partial.content;
+    if (partial.tags !== undefined) draft.tags = [...partial.tags];
+    draft.dirty = true;
+    saveStatus = 'dirty';
+    saveError = null;
+    emit();
+  };
+
+  /** 刷新左侧笔记列表：先保存当前草稿；若保存失败或仍未落库，刷新列表时保持当前草稿不变。 */
+  const refreshNotes = async (params?: {
+    scope?: NoteDraftScopeFilter;
+    query?: string;
+    preferredId?: string | null;
+  }) => {
+    const seq = ++fetchSeq;
+    loading = true;
+    emit();
+    try {
+      const savedOk = await flushSave();
+      const { notes: fetched } = await deps.listNotes({
+        scope: params?.scope,
+        q: params?.query || undefined,
+      });
+      if (!mounted() || fetchSeq !== seq) return;
+      notes = fetched;
+
+      // 保存失败或仍有最新未落库草稿时，严禁被搜索/筛选结果覆盖当前编辑草稿
+      if (!savedOk || shouldPreserveDirtyNoteDraft(draft)) {
+        if (!retainedNote && draft) {
+          const hitSelf = fetched.find((n) => n.id === draft?.id) ?? null;
+          if (hitSelf) retainedNote = hitSelf;
+        }
+        return;
+      }
+
+      const targetId = params?.preferredId !== undefined ? params.preferredId : selectedId;
+      const hit = targetId ? fetched.find((n) => n.id === targetId) : undefined;
+      const chosen = hit ?? fetched[0] ?? null;
+      loadNote(chosen);
+    } finally {
+      if (mounted() && fetchSeq === seq) {
+        loading = false;
+        emit();
+      }
+    }
+  };
+
+  /** 切换当前选中的笔记；若上一篇草稿保存失败则阻止切换并保持失败草稿可见。 */
+  const selectNote = async (note: NoteItem): Promise<boolean> => {
+    if (note.id === selectedId) return true;
+    const savedOk = await flushSave();
+    if (!savedOk || shouldPreserveDirtyNoteDraft(draft)) {
+      saveStatus = 'error';
+      if (!saveError) {
+        saveError = '当前草稿保存失败，请点击重试保存后再切换笔记。';
+      }
+      emit();
+      return false;
+    }
+    loadNote(note);
+    emit();
+    return true;
+  };
+
+  /** 在成功新建笔记后将其加入列表并设为当前编辑目标。 */
+  const applyCreatedNote = (note: NoteItem) => {
+    notes = [note, ...notes];
+    loadNote(note);
+    emit();
+  };
+
+  /** 删除指定笔记并切向列表中下一篇笔记。 */
+  const applyDeletedNote = (id: string) => {
+    notes = notes.filter((n) => n.id !== id);
+    const next = notes[0] ?? null;
+    loadNote(next);
+    emit();
+  };
+
+  return {
+    getState,
+    loadNote,
+    persistSnapshot,
+    flushSave,
+    updateDraftFields,
+    refreshNotes,
+    selectNote,
+    applyCreatedNote,
+    applyDeletedNote,
+  };
 }
