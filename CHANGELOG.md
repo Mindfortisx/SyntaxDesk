@@ -5,6 +5,18 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-22
+
+### Added
+- **清晰神经人声三层兜底引擎（Cloud HQ / Edge Neural / macOS 离线高清）**：Edge 神经语音升级至 96kbps MP3 并扩充至 10 款实测可用清晰英美声线；云端语音支持 OpenAI 兼容 `/audio/speech` 与 Google Gemini 原生 TTS（`gemini-3.8-flash-lite-tts` Interactions API + 自动 WAV 封装）；新增 macOS 离线高清/增强人声守护进程（`scripts/mac-tts.swift`），打包时随桌面端内置分发；提供可选「混合模式下自动回落云端 TTS」开关（默认关闭以防意外扣费）。
+- **零依赖系统代理隧道与语音诊断面板**：新增 HTTP CONNECT / SOCKS5 零依赖代理客户端，自动探测环境变量、Electron 系统代理及 macOS `scutil` 配置（支持 `NO_PROXY` 与本机回环绕过），并在设置页新增「语音诊断」面板一键检测代理与各语音引擎连通性。
+- **伴读栏引擎联动音色与透明降级提示**：右侧伴读栏语音控制联动当前引擎模式与持久化声线/语速配置；发生自动降级时清晰展示原因并支持「重试首选语音」。
+
+### Fixed
+- **修复 Edge 语音连接失败、技术文本报错与反复超时**：全量转义 Edge SSML 中的 `&`、`<`、`>`、引号及控制字符以杜绝代码/公式句触发 WebSocket 1007 断连；引入 Happy Eyeballs 错峰代理/直连竞速、连接池存活校验、握手失败即时销毁与 180 秒服务端熔断器（支持 `forceRetry` 立即复位），避免混合模式句句卡顿超时。
+- **修复选段朗读永久卡在「合成中…」与长划选等待过久**：前端预取缓存改为引用计数与同步清理，彻底修复快速切句/重读时的 `AbortSignal` 微任务竞态死锁；服务端全链路透传 `AbortSignal` 至队列与底层请求；多句划选自动拆句实现首句快速起播。
+- **修复设置页全云端模式保存不便与云端密钥安全隔离**：语音配置区新增就地保存按钮与底部粘性保存栏；禁止将纯文本 LLM 端点（DeepSeek/Ollama/LM Studio/DashScope 等）误复用为 `/audio/speech`，并严格执行跨 Origin 密钥隔离。
+
 ## [0.1.8] - 2026-12-06
 
 ### Changed / Security & Privacy

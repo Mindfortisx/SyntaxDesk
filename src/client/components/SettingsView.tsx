@@ -211,7 +211,7 @@ export function SettingsView({
   settings,
   dictStats,
   platform,
-  appVersion = '0.1.8',
+  appVersion = '0.1.9',
   onSaveSettings,
   onRefreshDictStats,
   onOpenOnboarding,
