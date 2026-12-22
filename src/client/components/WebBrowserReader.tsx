@@ -28,6 +28,7 @@ import type {
   RegionOcrResult,
   SentenceGrammar,
   SentenceItem,
+  TtsVoicesResponse,
   VocabFilterLevel,
   VocabItem,
   WebScrollPoint,
@@ -366,6 +367,81 @@ export function WebBrowserReader({
   }, [isDesktop, webviewInitialSrc]);
 
   const speech = useSpeech({ settings });
+  const [ttsVoices, setTtsVoices] = useState<TtsVoicesResponse | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getTtsVoices()
+      .then((res) => {
+        if (active) setTtsVoices(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 按当前生效引擎联动右侧音色选择器与持久化字段
+  const voiceControl = useMemo(() => {
+    if (settings.engineMode === 'cloud_hq') {
+      if (settings.cloudTtsProvider === 'gemini') {
+        const currentId = settings.geminiTtsVoice || 'Kore';
+        const list =
+          ttsVoices?.cloudGeminiVoices && ttsVoices.cloudGeminiVoices.length > 0
+            ? ttsVoices.cloudGeminiVoices
+            : [{ id: currentId, label: currentId, accent: 'US' }];
+        return {
+          options: list,
+          label: '音色选择（Gemini 云端）',
+          value: currentId,
+          onSelect: (voiceId: string) => void onUpdateSettings({ geminiTtsVoice: voiceId }),
+        };
+      }
+      const currentOpenAi = settings.cloudTtsVoice || 'alloy';
+      const rawOpenAi = ttsVoices?.cloudOpenAiVoices ?? ttsVoices?.cloudVoices ?? [];
+      const openAiList =
+        rawOpenAi.length > 0
+          ? rawOpenAi
+          : [{ id: currentOpenAi, label: currentOpenAi, accent: 'US' }];
+      return {
+        options: openAiList,
+        label: '音色选择（OpenAI 云端）',
+        value: currentOpenAi,
+        onSelect: (voiceId: string) => void onUpdateSettings({ cloudTtsVoice: voiceId }),
+      };
+    }
+    if (settings.hybridTtsEngine !== 'browser') {
+      const currentEdge = settings.edgeTtsVoice || 'en-US-AriaNeural';
+      const rawEdge = ttsVoices?.edgeVoices ?? [];
+      const edgeList =
+        rawEdge.length > 0
+          ? rawEdge
+          : [{ id: currentEdge, label: currentEdge, accent: 'US' }];
+      return {
+        options: edgeList,
+        label: '音色选择（Edge 神经）',
+        value: currentEdge,
+        onSelect: (voiceId: string) => void onUpdateSettings({ edgeTtsVoice: voiceId }),
+      };
+    }
+    return {
+      options: undefined,
+      label: '音色选择（浏览器离线）',
+      value: speech.selectedVoiceURI,
+      onSelect: undefined,
+    };
+  }, [
+    settings.engineMode,
+    settings.hybridTtsEngine,
+    settings.cloudTtsProvider,
+    settings.geminiTtsVoice,
+    settings.cloudTtsVoice,
+    settings.edgeTtsVoice,
+    speech.selectedVoiceURI,
+    ttsVoices,
+    onUpdateSettings,
+  ]);
   const quickTranslation = useQuickTranslation(
     webSelection?.text || null,
     settings.quickTranslateMode ?? 'local_only'
@@ -1749,11 +1825,25 @@ export function WebBrowserReader({
             bookmarkedKeys={bookmarkedGrammarKeys}
             speechSupported={speech.supported}
             engineLabel={speech.activeEngineLabel}
+            actualEngine={speech.actualEngine}
+            isLoadingAudio={speech.isLoadingAudio}
+            lastFallbackReason={speech.lastFallbackReason}
+            onRetryNeural={speech.retryNeural}
             voices={speech.voices}
             selectedVoiceURI={speech.selectedVoiceURI}
-            onSelectVoice={speech.setSelectedVoiceURI}
+            onSelectVoice={(uri) => {
+              speech.setSelectedVoiceURI(uri);
+              void onUpdateSettings({ speechVoice: uri });
+            }}
+            voiceOptions={voiceControl.options}
+            voiceSelectorLabel={voiceControl.label}
+            selectedEngineVoice={voiceControl.value}
+            onSelectEngineVoice={voiceControl.onSelect}
             rate={speech.rate}
-            onChangeRate={speech.setRate}
+            onChangeRate={(r) => {
+              speech.setRate(r);
+              void onUpdateSettings({ speechRate: r });
+            }}
             isSpeaking={speech.isSpeaking}
             isPaused={speech.isPaused}
             onSpeakAll={() => speech.speakSentences(pageSentences, 0)}

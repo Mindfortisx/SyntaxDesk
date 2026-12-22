@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
   Compass,
   Database,
@@ -34,6 +36,7 @@ import {
 import type {
   AnalysisMode,
   AppSettings,
+  CloudTtsProvider,
   DictStats,
   EngineMode,
   HybridTtsEngine,
@@ -42,6 +45,8 @@ import type {
   MasteredWordItem,
   OcrMode,
   StorageInfo,
+  TtsDiagnoseResult,
+  TtsVoiceOption,
   UpdateCheckResult,
   VocabFilterLevel,
 } from '../../shared/types.js';
@@ -55,7 +60,7 @@ import {
   updateOpenAIBaseUrlInForm,
   type LlmPreset,
 } from '../constants/llmPresets.js';
-import { useSpeech } from '../hooks/useSpeech.js';
+import { buildPreviewSettingsOverride, useSpeech } from '../hooks/useSpeech.js';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -107,11 +112,67 @@ const SHORTCUT_ITEMS: Array<{
   },
 ];
 
+/** 比较单个设置字段是否发生实际变更（兼容 undefined 与空串或 false 的等价默认值）。 */
+function isSettingFieldDirty(nextVal: unknown, savedVal: unknown): boolean {
+  if (nextVal === savedVal) return false;
+  const isNextEmpty = nextVal === undefined || nextVal === '' || nextVal === false;
+  const isSavedEmpty = savedVal === undefined || savedVal === '' || savedVal === false;
+  if (isNextEmpty && isSavedEmpty) return false;
+  return true;
+}
+
 /** 读取设置对象中指定快捷键字段的当前有效值（未配置过时回落默认值）。 */
 function resolveShortcutValue(target: AppSettings, item: { key: ShortcutFieldKey; defaultValue: string }): string {
   const raw = target[item.key];
   return raw === undefined ? item.defaultValue : raw;
 }
+
+/** 格式化字节数为便于阅读的 B / KB / MB 文本。 */
+function formatCacheSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+/** 检测云端 OpenAI 兼容 TTS 是否在未单独填写地址的情况下误复用非 TTS 端点或跨服务商。 */
+function getCloudTtsEndpointWarning(form: AppSettings): string | null {
+  if ((form.cloudTtsProvider ?? 'openai') !== 'openai') return null;
+  const customBase = form.cloudTtsBaseUrl.trim();
+  if (customBase) {
+    const customOrigin = extractEndpointOrigin(customBase);
+    const llmOrigin = extractEndpointOrigin(form.openaiBaseUrl);
+    if (!form.cloudTtsApiKey.trim() && customOrigin && llmOrigin && customOrigin !== llmOrigin) {
+      return '已填写独立 Cloud TTS Base URL，但 API Key 留空；为防止密钥跨服务商泄露，服务端不会复用下方 LLM API Key，请填入对应的 Cloud TTS API Key。';
+    }
+    return null;
+  }
+
+  if (form.llmProvider === 'gemini') {
+    return '提示：当前主大模型为 Gemini，未填写独立 Cloud TTS Base URL（不影响保存设置）；如需使用 OpenAI 兼容 TTS 请填入独立地址与 API Key，或切换为「Gemini 原生 TTS」。';
+  }
+
+  const base = form.openaiBaseUrl.trim().toLowerCase();
+  if (isLocalLlmConfigured(form)) {
+    return '检测到下方 LLM 为本机 Ollama / LM Studio，通常不支持 `/audio/speech`；请填写独立的 Cloud TTS 地址与 Key，或切换为「Gemini 原生 TTS」。';
+  }
+  if (base.includes('deepseek.com')) {
+    return '检测到下方 LLM 为 DeepSeek，暂不提供 `/audio/speech` TTS 接口；请单独填写支持 TTS 的 Cloud TTS Base URL 与 API Key，或切换为「Gemini 原生 TTS」。';
+  }
+  if (base.includes('dashscope.aliyuncs.com')) {
+    return '检测到下方 LLM 为通义千问 DashScope，其兼容端点不直接提供 OpenAI `/audio/speech`；请填写独立 Cloud TTS 地址与 Key，或切换为「Gemini 原生 TTS」。';
+  }
+  if (base.includes('siliconflow.cn')) {
+    return '提示：硅基流动需要专用语音模型名（如 FunAudioLLM/...）才能调用音频接口；如遇报错请单独配置 OpenAI TTS 或切换 Gemini 原生 TTS。';
+  }
+  return null;
+}
+
+const DEFAULT_GEMINI_VOICES: TtsVoiceOption[] = [
+  { id: 'Kore', label: 'Kore（清晰自然女声）', accent: 'US' },
+  { id: 'Puck', label: 'Puck（轻快自然男声）', accent: 'US' },
+  { id: 'Aoede', label: 'Aoede（温和叙事女声）', accent: 'US' },
+  { id: 'Fenrir', label: 'Fenrir（沉稳低沉男声）', accent: 'US' },
+];
 
 const ANALYSIS_MODES: Array<{
   id: AnalysisMode;
@@ -173,8 +234,13 @@ export function SettingsView({
   const [dictLoading, setDictLoading] = useState(false);
   const [dictMsg, setDictMsg] = useState<string | null>(null);
   const [mastered, setMastered] = useState<MasteredWordItem[]>([]);
-  const [edgeVoices, setEdgeVoices] = useState<Array<{ id: string; label: string }>>([]);
-  const [cloudVoices, setCloudVoices] = useState<Array<{ id: string; label: string }>>([]);
+  const [edgeVoices, setEdgeVoices] = useState<TtsVoiceOption[]>([]);
+  const [cloudVoices, setCloudVoices] = useState<TtsVoiceOption[]>([]);
+  const [geminiVoices, setGeminiVoices] = useState<TtsVoiceOption[]>(DEFAULT_GEMINI_VOICES);
+  const [macEnhancedVoices, setMacEnhancedVoices] = useState<TtsVoiceOption[]>([]);
+  const [diagnosingTts, setDiagnosingTts] = useState(false);
+  const [diagnoseResult, setDiagnoseResult] = useState<TtsDiagnoseResult | null>(null);
+  const [diagnoseError, setDiagnoseError] = useState<string | null>(null);
   const [recordingKey, setRecordingKey] = useState<ShortcutFieldKey | null>(null);
   const [shortcutHint, setShortcutHint] = useState<string | null>(null);
   const [shortcutSaving, setShortcutSaving] = useState(false);
@@ -204,7 +270,7 @@ export function SettingsView({
   const openaiKeyOriginRef = useRef<string>(extractEndpointOrigin(settings.openaiBaseUrl));
   const recordingBoxRef = useRef<HTMLDivElement | null>(null);
 
-  const previewSpeech = useSpeech({ settings: form });
+  const previewSpeech = useSpeech({ settings: form, overrideForPreview: true });
 
   // Merge only externally changed fields so instant-saving shortcuts won't clobber other unsaved inputs
   useEffect(() => {
@@ -351,7 +417,15 @@ export function SettingsView({
       .getTtsVoices()
       .then((res) => {
         setEdgeVoices(res.edgeVoices);
-        setCloudVoices(res.cloudVoices);
+        setCloudVoices(
+          res.cloudOpenAiVoices && res.cloudOpenAiVoices.length > 0
+            ? res.cloudOpenAiVoices
+            : res.cloudVoices
+        );
+        if (res.cloudGeminiVoices && res.cloudGeminiVoices.length > 0) {
+          setGeminiVoices(res.cloudGeminiVoices);
+        }
+        setMacEnhancedVoices(res.macEnhancedVoices ?? []);
       })
       .catch(() => {});
   }, [loadStorageInfo]);
@@ -409,6 +483,23 @@ export function SettingsView({
       });
     } finally {
       setTesting(false);
+    }
+  };
+
+  /** 一键诊断代理探测、Edge 含特殊字符实测、Cloud TTS 配置、macOS 离线声线与缓存占用。 */
+  const handleDiagnoseTts = async () => {
+    setDiagnosingTts(true);
+    setDiagnoseError(null);
+    try {
+      const res = await api.diagnoseTts(buildPreviewSettingsOverride(form));
+      setDiagnoseResult(res);
+      if (res.macEnhancedVoices) {
+        setMacEnhancedVoices(res.macEnhancedVoices);
+      }
+    } catch (err) {
+      setDiagnoseError(err instanceof Error ? err.message : '语音诊断失败');
+    } finally {
+      setDiagnosingTts(false);
     }
   };
 
@@ -655,6 +746,20 @@ export function SettingsView({
   };
 
   const isLocalModel = isLocalLlmConfigured(form);
+  const cloudTtsWarning = getCloudTtsEndpointWarning(form);
+  const activeCloudProvider: CloudTtsProvider = form.cloudTtsProvider ?? 'openai';
+  const hasUnsavedChanges = (Object.keys(form) as Array<keyof AppSettings>).some((key) =>
+    isSettingFieldDirty(form[key], settings[key])
+  );
+
+  /** 放弃未保存的表单修改并还原为当前已落盘的设置快照。 */
+  const handleDiscardUnsaved = () => {
+    setForm(settings);
+    openaiKeyOriginRef.current = extractEndpointOrigin(settings.openaiBaseUrl);
+    setSaveError(null);
+    setSaveNotice(null);
+    setPresetKeyClearedNotice(null);
+  };
 
   return (
     <div className="mx-auto max-w-4xl space-y-6 px-6 py-8">
@@ -760,31 +865,162 @@ export function SettingsView({
         <section className="rounded-2xl border border-stone-200 bg-white p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-stone-900">2. AI 与语音引擎模式</h3>
-            <button
-              type="button"
-              onClick={() =>
-                previewSpeech.speakSingleText(
-                  'Deep reading reshapes analytical thinking and builds lasting intuition.'
-                )
-              }
-              className="flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
-            >
-              <Volume2 className="h-3.5 w-3.5 text-amber-700" />
-              试听当前语音（{previewSpeech.activeEngineLabel}）
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  previewSpeech.speakSingleText(
+                    'Deep reading reshapes analytical thinking and builds lasting intuition.'
+                  )
+                }
+                className="flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+              >
+                {previewSpeech.isLoadingAudio ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-700" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-amber-700" />
+                )}
+                试听当前语音（{previewSpeech.activeEngineLabel}）
+              </button>
+              <button
+                type="button"
+                disabled={diagnosingTts}
+                onClick={() => void handleDiagnoseTts()}
+                className="flex items-center gap-1.5 rounded-lg bg-stone-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-stone-800 disabled:opacity-60"
+              >
+                {diagnosingTts ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+                {diagnosingTts ? '诊断中...' : '一键诊断语音引擎'}
+              </button>
+            </div>
           </div>
+
+          <p className="text-[11px] text-stone-500">
+            {form.engineMode === 'cloud_hq'
+              ? '已选择「全云端高质量模式」'
+              : '已选择「混合省钱模式」'}
+            {hasUnsavedChanges
+              ? '（尚未保存，请点击下方「立即保存设置」或吸底悬浮保存条）'
+              : '（当前已与本地配置同步）'}
+          </p>
+
+          {hasUnsavedChanges && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-3 py-2 text-xs text-amber-950">
+              <span>检测到语音或引擎模式有未保存修改，保存后立即在阅读页生效。</span>
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-700 px-3 py-1 text-[11px] font-medium text-white hover:bg-amber-800 disabled:opacity-60"
+              >
+                <Save className="h-3 w-3" />
+                {saving ? '保存中...' : '立即保存设置'}
+              </button>
+            </div>
+          )}
+
+          {previewSpeech.lastFallbackReason && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                {previewSpeech.lastFallbackReason}
+              </span>
+              <button
+                type="button"
+                onClick={previewSpeech.retryNeural}
+                className="rounded-md bg-amber-700 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-amber-800"
+              >
+                重试高清语音
+              </button>
+            </div>
+          )}
+
+          {diagnoseError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {diagnoseError}
+            </div>
+          )}
+
+          {diagnoseResult && (
+            <div className="space-y-2.5 rounded-xl border border-stone-200 bg-stone-50/80 p-3.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-stone-900">
+                  语音链路诊断报告（{new Date(diagnoseResult.checkedAt).toLocaleTimeString('zh-CN')}）
+                </span>
+                <span className="text-[11px] text-stone-500">
+                  本地缓存：{diagnoseResult.cache.fileCount} 个文件（{formatCacheSize(diagnoseResult.cache.totalBytes)}）
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 rounded-lg bg-white px-2.5 py-1.5 text-[11px] text-stone-700 ring-1 ring-stone-200/80">
+                <span className="font-medium text-stone-900">系统代理：</span>
+                {diagnoseResult.proxy.enabled ? (
+                  <span className="text-emerald-700">
+                    已探测到 {diagnoseResult.proxy.source} · {diagnoseResult.proxy.maskedUrl || diagnoseResult.proxy.endpoint}
+                  </span>
+                ) : (
+                  <span className="text-stone-500">未检测到系统代理（直连模式）</span>
+                )}
+              </div>
+
+              {diagnoseResult.cloudConfigWarning && (
+                <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                  <span>{diagnoseResult.cloudConfigWarning}</span>
+                </div>
+              )}
+
+              <div className="grid gap-2 sm:grid-cols-2">
+                {diagnoseResult.checks.map((chk) => (
+                  <div
+                    key={chk.engine}
+                    className="rounded-lg bg-white p-2.5 ring-1 ring-stone-200/80"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-stone-900">{chk.label}</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          chk.status === 'ok'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : chk.status === 'warn'
+                              ? 'bg-amber-50 text-amber-800'
+                              : chk.status === 'error'
+                                ? 'bg-rose-50 text-rose-700'
+                                : 'bg-stone-100 text-stone-500'
+                        }`}
+                      >
+                        {chk.status === 'ok'
+                          ? `正常${chk.latencyMs ? ` · ${chk.latencyMs}ms` : ''}`
+                          : chk.status === 'warn'
+                            ? '警告'
+                            : chk.status === 'error'
+                              ? '异常'
+                              : '不可用'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-stone-600">{chk.message}</p>
+                    {chk.hint && (
+                      <p className="mt-0.5 text-[10px] leading-relaxed text-stone-500">{chk.hint}</p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid gap-3 sm:grid-cols-2">
             {[
               {
                 id: 'hybrid_saving' as EngineMode,
                 title: '混合省钱模式（默认）',
-                desc: '音标与基础词义走本地词典（免费秒出），仅在深度语法解析时调大模型且强制缓存；语音优先免费 Edge 神经语音（异常自动降级浏览器离线语音）。',
+                desc: '音标与基础词义走本地词典（免费秒出），仅在深度语法解析时调大模型且强制缓存；语音优先免费 Edge 神经语音，异常自动回落 macOS 高清离线或浏览器优选声线。',
               },
               {
                 id: 'cloud_hq' as EngineMode,
                 title: '全云端高质量模式',
-                desc: '语境词汇与语法拆解由大模型输出，语音朗读调用云端 TTS API（兼容 /v1/audio/speech，带本地 MP3 缓存防重复计费）。',
+                desc: '语境词汇与语法拆解由大模型输出，语音朗读支持 OpenAI 兼容 TTS 或 Gemini 原生 TTS（带本地音频缓存防重复计费）。',
               },
             ].map((eng) => (
               <label
@@ -810,93 +1046,312 @@ export function SettingsView({
           </div>
 
           {form.engineMode === 'hybrid_saving' ? (
-            <div className="grid gap-3 rounded-xl bg-stone-50 p-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">
-                  混合模式语音引擎
-                </label>
-                <select
-                  value={form.hybridTtsEngine}
-                  onChange={(e) =>
-                    setForm({ ...form, hybridTtsEngine: e.target.value as HybridTtsEngine })
-                  }
-                  className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
-                >
-                  <option value="edge">Edge 神经语音（免费自然 · 带本地缓存）</option>
-                  <option value="browser">浏览器离线语音（完全离线 · 零网络依赖）</option>
-                </select>
-              </div>
-              {form.hybridTtsEngine === 'edge' && (
+            <div className="space-y-3 rounded-xl bg-stone-50 p-4">
+              <div className="grid gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-stone-700">
-                    Edge 英文主播音色
+                    混合模式语音引擎
                   </label>
                   <select
-                    value={form.edgeTtsVoice}
-                    onChange={(e) => setForm({ ...form, edgeTtsVoice: e.target.value })}
+                    value={form.hybridTtsEngine}
+                    onChange={(e) =>
+                      setForm({ ...form, hybridTtsEngine: e.target.value as HybridTtsEngine })
+                    }
                     className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
                   >
-                    {edgeVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
-                      </option>
-                    ))}
+                    <option value="edge">Edge 神经语音（免费自然 · 带本地缓存）</option>
+                    <option value="browser">浏览器离线语音（完全离线 · 零网络依赖）</option>
                   </select>
+                </div>
+                {form.hybridTtsEngine === 'edge' && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-stone-700">
+                      Edge 英文主播音色
+                    </label>
+                    <select
+                      value={form.edgeTtsVoice}
+                      onChange={(e) => setForm({ ...form, edgeTtsVoice: e.target.value })}
+                      className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                    >
+                      {(edgeVoices.length > 0
+                        ? edgeVoices
+                        : [{ id: form.edgeTtsVoice || 'en-US-AriaNeural', label: form.edgeTtsVoice || 'en-US-AriaNeural' }]
+                      ).map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {form.hybridTtsEngine === 'edge' && (
+                <div className="space-y-2.5">
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-stone-200 bg-white px-3 py-2 text-xs text-stone-700">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(form.ttsFallbackToCloud)}
+                      onChange={(e) =>
+                        setForm({ ...form, ttsFallbackToCloud: e.target.checked })
+                      }
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Edge 语音异常时允许回落已配置的云端高清 TTS（可能产生少量 API 费用，默认关闭）
+                    </span>
+                  </label>
+
+                  {Boolean(form.ttsFallbackToCloud) && (
+                    <div className="space-y-2 rounded-lg border border-stone-200 bg-white px-3 py-2.5">
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-stone-700">
+                            回落云端通道
+                          </label>
+                          <select
+                            aria-label="回落云端通道"
+                            value={activeCloudProvider}
+                            onChange={(e) =>
+                              setForm({
+                                ...form,
+                                cloudTtsProvider: e.target.value as CloudTtsProvider,
+                              })
+                            }
+                            className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                          >
+                            <option value="gemini">
+                              Gemini 原生 TTS（gemini-3.8-flash-lite-tts）
+                            </option>
+                            <option value="openai">OpenAI 兼容 TTS</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-stone-700">
+                            {activeCloudProvider === 'gemini'
+                              ? '回落 Gemini 音色'
+                              : '回落 OpenAI 音色'}
+                          </label>
+                          {activeCloudProvider === 'gemini' ? (
+                            <select
+                              aria-label="回落 Gemini 音色"
+                              value={form.geminiTtsVoice || 'Kore'}
+                              onChange={(e) =>
+                                setForm({ ...form, geminiTtsVoice: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                            >
+                              {geminiVoices.map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <select
+                              aria-label="回落 OpenAI 音色"
+                              value={form.cloudTtsVoice}
+                              onChange={(e) =>
+                                setForm({ ...form, cloudTtsVoice: e.target.value })
+                              }
+                              className="w-full rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-amber-500"
+                            >
+                              {(cloudVoices.length > 0
+                                ? cloudVoices
+                                : [
+                                    {
+                                      id: form.cloudTtsVoice || 'alloy',
+                                      label: form.cloudTtsVoice || 'alloy',
+                                    },
+                                  ]
+                              ).map((v) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.label}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      </div>
+                      {activeCloudProvider === 'gemini' && !form.geminiApiKey.trim() && (
+                        <p className="text-[11px] text-amber-800">
+                          尚未填写 Gemini API Key，可在下方「3. 大模型接口配置 → Google Gemini」配置（未配置时将自动跳过或尝试另一可用云端通道）。
+                        </p>
+                      )}
+                      {activeCloudProvider === 'openai' && cloudTtsWarning && (
+                        <p className="text-[11px] leading-relaxed text-amber-800">
+                          {cloudTtsWarning}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           ) : (
-            <div className="grid gap-3 rounded-xl bg-stone-50 p-4 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">
-                  Cloud TTS Base URL（留空则复用下方 OpenAI Base URL）
-                </label>
-                <input
-                  type="text"
-                  value={form.cloudTtsBaseUrl}
-                  onChange={(e) => setForm({ ...form, cloudTtsBaseUrl: e.target.value })}
-                  placeholder="https://api.openai.com/v1"
-                  className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
-                />
+            <div className="space-y-3 rounded-xl bg-stone-50 p-4">
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: 'openai' as CloudTtsProvider, label: 'OpenAI 兼容 TTS' },
+                    { id: 'gemini' as CloudTtsProvider, label: 'Gemini 原生 TTS（复用 Gemini Key）' },
+                  ] as const
+                ).map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => setForm({ ...form, cloudTtsProvider: ch.id })}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                      activeCloudProvider === ch.id
+                        ? 'border-stone-900 bg-stone-900 text-white'
+                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-100'
+                    }`}
+                  >
+                    {ch.label}
+                  </button>
+                ))}
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">
-                  Cloud TTS API Key（留空则复用下方 OpenAI Key）
-                </label>
-                <input
-                  type="password"
-                  value={form.cloudTtsApiKey}
-                  onChange={(e) => setForm({ ...form, cloudTtsApiKey: e.target.value })}
-                  placeholder="sk-..."
-                  className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">TTS 模型</label>
-                <input
-                  type="text"
-                  value={form.cloudTtsModel}
-                  onChange={(e) => setForm({ ...form, cloudTtsModel: e.target.value })}
-                  placeholder="tts-1"
-                  className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-stone-700">TTS 音色</label>
+
+              {activeCloudProvider === 'openai' ? (
+                <div className="space-y-3">
+                  {cloudTtsWarning && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-950">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                      <span>{cloudTtsWarning}</span>
+                    </div>
+                  )}
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Cloud TTS Base URL（留空仅在下方同源时复用）
+                      </label>
+                      <input
+                        type="text"
+                        value={form.cloudTtsBaseUrl}
+                        onChange={(e) => setForm({ ...form, cloudTtsBaseUrl: e.target.value })}
+                        placeholder="https://api.openai.com/v1"
+                        className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">
+                        Cloud TTS API Key（独立地址须填对应 Key）
+                      </label>
+                      <input
+                        type="password"
+                        value={form.cloudTtsApiKey}
+                        onChange={(e) => setForm({ ...form, cloudTtsApiKey: e.target.value })}
+                        placeholder="sk-..."
+                        className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">TTS 模型</label>
+                      <input
+                        type="text"
+                        value={form.cloudTtsModel}
+                        onChange={(e) => setForm({ ...form, cloudTtsModel: e.target.value })}
+                        placeholder="tts-1"
+                        className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-stone-700">TTS 音色</label>
+                      <select
+                        value={form.cloudTtsVoice}
+                        onChange={(e) => setForm({ ...form, cloudTtsVoice: e.target.value })}
+                        className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                      >
+                        {cloudVoices.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div
+                    className={`rounded-lg px-3 py-2 text-[11px] ${
+                      form.geminiApiKey.trim()
+                        ? 'bg-emerald-50 text-emerald-800'
+                        : 'bg-amber-50 text-amber-900'
+                    }`}
+                  >
+                    {form.geminiApiKey.trim()
+                      ? '已检测到下方 Gemini API Key，将直接复用 gemini-3.8-flash-lite-tts 进行原生 TTS 合成并本地 WAV 缓存。'
+                      : '尚未配置 Gemini API Key，请在下方「3. 大模型接口配置 → Google Gemini 原生接口」填写后再试听或使用（模型：gemini-3.8-flash-lite-tts）。'}
+                  </div>
+                  <div className="sm:max-w-xs">
+                    <label className="mb-1 block text-xs font-medium text-stone-700">
+                      Gemini 英文人声
+                    </label>
+                    <select
+                      value={form.geminiTtsVoice || 'Kore'}
+                      onChange={(e) => setForm({ ...form, geminiTtsVoice: e.target.value })}
+                      className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                    >
+                      {geminiVoices.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* L3 macOS 高清离线人声状态与挑选 */}
+          <div className="rounded-xl border border-stone-200 bg-stone-50/60 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-stone-800">
+                本机 L3 离线高清人声（macOS Enhanced / Premium）
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  macEnhancedVoices.length > 0
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-stone-200/70 text-stone-600'
+                }`}
+              >
+                {macEnhancedVoices.length > 0
+                  ? `已检测到 ${macEnhancedVoices.length} 个高清离线声线`
+                  : isMacPlatform
+                    ? '未检测到增强离线声线'
+                    : '仅 macOS 可用'}
+              </span>
+            </div>
+            {macEnhancedVoices.length > 0 ? (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <label className="text-[11px] text-stone-600">离线兜底优选：</label>
                 <select
-                  value={form.cloudTtsVoice}
-                  onChange={(e) => setForm({ ...form, cloudTtsVoice: e.target.value })}
-                  className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs outline-none focus:border-amber-500"
+                  value={form.macTtsVoice || ''}
+                  onChange={(e) => setForm({ ...form, macTtsVoice: e.target.value })}
+                  className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] outline-none focus:border-amber-500"
                 >
-                  {cloudVoices.map((v) => (
+                  <option value="">自动优选最高清晰度声线</option>
+                  {macEnhancedVoices.map((v) => (
                     <option key={v.id} value={v.id}>
                       {v.label}
                     </option>
                   ))}
                 </select>
               </div>
-            </div>
-          )}
+            ) : isMacPlatform ? (
+              <p className="mt-1.5 text-[11px] leading-relaxed text-stone-500">
+                可在「系统设置 → 辅助功能 → 朗读内容 → 系统声音 → 管理声音 → 英语（美国/英国）」下载
+                Enhanced / Premium 高清人声，断网或 Edge 波动时自动接管。
+              </p>
+            ) : (
+              <p className="mt-1.5 text-[11px] text-stone-500">
+                当前平台将跳过 macOS 离线引擎，在网络语音异常时直接回落至浏览器优选声线。
+              </p>
+            )}
+          </div>
         </section>
 
         {/* 3. LLM Config */}
@@ -1231,22 +1686,44 @@ export function SettingsView({
           </div>
         </section>
 
-        <div className="flex items-center gap-3">
-          <button
-            type="submit"
-            disabled={saving}
-            className="flex items-center gap-2 rounded-xl bg-stone-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-stone-800 disabled:opacity-60"
-          >
-            <Save className="h-4 w-4" />
-            {saving ? '保存中...' : '保存全部设置'}
-          </button>
-          {saveNotice && (
-            <span className="flex items-center gap-1 text-xs font-medium text-emerald-700">
-              <CheckCircle2 className="h-4 w-4" />
-              {saveNotice}
-            </span>
-          )}
-          {saveError && <span className="text-xs font-medium text-rose-600">{saveError}</span>}
+        <div className="sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200/90 bg-white/95 px-4 py-3 shadow-lg backdrop-blur-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5 text-xs">
+            <button
+              type="submit"
+              disabled={saving}
+              className={`flex items-center gap-2 rounded-xl px-5 py-2 text-sm font-medium text-white disabled:opacity-60 ${
+                hasUnsavedChanges
+                  ? 'bg-amber-700 hover:bg-amber-800'
+                  : 'bg-stone-900 hover:bg-stone-800'
+              }`}
+            >
+              <Save className="h-4 w-4" />
+              {saving ? '保存中...' : '保存全部设置'}
+            </button>
+            {hasUnsavedChanges && (
+              <>
+                <span className="font-medium text-amber-800">有未保存的更改</span>
+                <button
+                  type="button"
+                  onClick={handleDiscardUnsaved}
+                  className="rounded-lg border border-stone-200 px-2.5 py-1 text-[11px] text-stone-600 hover:bg-stone-100"
+                >
+                  放弃更改
+                </button>
+              </>
+            )}
+            {saveNotice && !hasUnsavedChanges && (
+              <span className="flex items-center gap-1 font-medium text-emerald-700">
+                <CheckCircle2 className="h-4 w-4" />
+                {saveNotice}
+              </span>
+            )}
+            {saveError && (
+              <span role="alert" className="font-medium text-rose-600">
+                {saveError}
+              </span>
+            )}
+          </div>
         </div>
       </form>
 
@@ -1297,8 +1774,9 @@ export function SettingsView({
 
           {storageInfo && (() => {
             const secretBroken =
-              storageInfo.secretStorage.hasPlaintextSecrets ||
-              storageInfo.secretStorage.keyEncryptFailed;
+              storageInfo.secretStorage.keyEncryptFailed ||
+              (storageInfo.secretStorage.available &&
+                storageInfo.secretStorage.hasPlaintextSecrets);
             return (
               <span
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium ${
@@ -1330,15 +1808,28 @@ export function SettingsView({
           })()}
         </div>
 
-        {(storageInfo?.secretStorage.hasPlaintextSecrets ||
-          storageInfo?.secretStorage.keyEncryptFailed) && (
+        {(storageInfo?.secretStorage.keyEncryptFailed ||
+          (storageInfo?.secretStorage.available &&
+            storageInfo?.secretStorage.hasPlaintextSecrets)) && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              检测到当前系统钥匙串加密失败或数据库内仍存在未加密的明文密钥。系统已禁止将明文新密钥静默落盘；请检查系统钥匙串访问授权后点击「保存全部设置」完成重新加密。
+              检测到当前系统钥匙串加密失败或钥匙串可用但数据库内仍存在未加密明文密钥。系统已禁止将明文新密钥静默落盘；请检查系统钥匙串访问授权后点击「保存全部设置」完成重新加密。
             </span>
           </div>
         )}
+
+        {storageInfo &&
+          !storageInfo.secretStorage.available &&
+          !storageInfo.secretStorage.keyEncryptFailed &&
+          storageInfo.secretStorage.hasPlaintextSecrets && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              <Lock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                当前运行于独立 Node / Web 开发模式，系统钥匙串暂不可用；设置可正常保存，API Key 已通过本机文件权限（0700/0600）收敛保护。打包桌面端启动时将自动启用系统钥匙串加密。
+              </span>
+            </div>
+          )}
 
         {storageInfo?.secretStorage.keyDecryptFailed && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">

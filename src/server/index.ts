@@ -101,7 +101,22 @@ import {
   exportSingleNoteAsMarkdown,
   sanitizeNoteFilename,
 } from './services/notes.js';
-import { CLOUD_TTS_VOICES, EDGE_VOICES, synthesizeSpeech } from './services/tts.js';
+import {
+  CLOUD_TTS_VOICES,
+  EDGE_VOICES,
+  GEMINI_TTS_VOICES,
+  TtsError,
+  closeMacTtsDaemon,
+  diagnoseTts,
+  isTtsAbortError,
+  listMacEnhancedVoices,
+  resetCloudProxyAgentCache,
+  resetEdgeConnectionPool,
+  resolveSafeTtsSettings,
+  synthesizeSpeech,
+  type ActiveTtsEngine,
+} from './services/tts.js';
+import { detectSystemProxyInfo } from './services/netProxy.js';
 import {
   cancelUpdateDownload,
   checkLatestRelease,
@@ -1080,10 +1095,16 @@ export function createApp(
     }
   });
 
-  app.get('/api/tts/voices', (c) => {
+  app.get('/api/tts/voices', async (c) => {
+    const macEnhancedVoices = await listMacEnhancedVoices();
+    const proxy = detectSystemProxyInfo('https://speech.platform.bing.com');
     return c.json({
       edgeVoices: EDGE_VOICES,
       cloudVoices: CLOUD_TTS_VOICES,
+      cloudOpenAiVoices: CLOUD_TTS_VOICES,
+      cloudGeminiVoices: GEMINI_TTS_VOICES,
+      macEnhancedVoices,
+      proxy,
     });
   });
 
@@ -1091,31 +1112,64 @@ export function createApp(
     try {
       const body = (await c.req.json()) as {
         text?: string;
-        engine?: 'edge' | 'cloud_openai';
+        engine?: ActiveTtsEngine;
         voice?: string;
+        rate?: number;
+        forceRetry?: boolean;
         settingsOverride?: Partial<AppSettings>;
       };
       if (!body.text?.trim()) {
-        return c.json({ error: '待朗读文本为空' }, 400);
+        return c.json(
+          { error: '待朗读文本为空', errorCode: 'EMPTY_TEXT', fallback: 'browser' },
+          400
+        );
       }
-      const settings = { ...getSettings(db), ...(body.settingsOverride ?? {}) };
+      const allowedEngines = new Set<string>(['edge', 'cloud_openai', 'cloud_gemini', 'mac_neural']);
+      const engine =
+        body.engine && allowedEngines.has(body.engine) ? body.engine : undefined;
+      const settings = resolveSafeTtsSettings(getSettings(db), body.settingsOverride);
       const result = await synthesizeSpeech(body.text, settings, {
-        engine: body.engine,
+        engine,
         voice: body.voice,
+        rate: typeof body.rate === 'number' && Number.isFinite(body.rate) ? body.rate : undefined,
+        forceRetry: body.forceRetry === true,
+        signal: c.req.raw.signal,
       });
+
+      const headers: Record<string, string> = {
+        'Content-Type': result.mimeType,
+        'X-TTS-Engine': result.engine,
+        'X-TTS-Voice': encodeURIComponent(result.voice),
+        'X-TTS-Cached': result.cached ? '1' : '0',
+        'Cache-Control': 'no-store',
+      };
+      if (result.fallbackReason) {
+        headers['X-TTS-Fallback-Reason'] = encodeURIComponent(result.fallbackReason);
+      }
 
       return new Response(new Uint8Array(result.buffer), {
         status: 200,
-        headers: {
-          'Content-Type': 'audio/mpeg',
-          'X-TTS-Engine': result.engine,
-          'X-TTS-Cached': result.cached ? '1' : '0',
-          'Cache-Control': 'no-store',
-        },
+        headers,
       });
     } catch (err) {
+      if (isTtsAbortError(err) || c.req.raw.signal.aborted) {
+        return new Response(null, { status: 499 });
+      }
+      const errorCode = err instanceof TtsError ? err.code : 'ALL_ENGINES_FAILED';
       const message = err instanceof Error ? err.message : 'TTS 合成失败';
-      return c.json({ error: message, fallback: 'browser' }, 502);
+      return c.json({ error: message, errorCode, fallback: 'browser' }, 502);
+    }
+  });
+
+  app.post('/api/tts/diagnose', async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as Partial<AppSettings>;
+      const settings = resolveSafeTtsSettings(getSettings(db), body);
+      const result = await diagnoseTts(settings);
+      return c.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '语音引擎体检失败';
+      return c.json({ error: message }, 400);
     }
   });
 
@@ -1291,6 +1345,9 @@ export async function startServer(options?: {
     url,
     close: async () => {
       appCleanupHandlers.get(app)?.();
+      resetEdgeConnectionPool();
+      resetCloudProxyAgentCache();
+      closeMacTtsDaemon();
       await bound.close();
     },
   };

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type HTMLAttributes } from 'react';
 import {
+  AlertTriangle,
   BookmarkPlus,
   Check,
   ChevronDown,
@@ -17,7 +18,12 @@ import {
   Star,
   Volume2,
 } from 'lucide-react';
-import type { QuickTranslateMode, SentenceGrammar, SentenceItem } from '../../shared/types.js';
+import type {
+  QuickTranslateMode,
+  SentenceGrammar,
+  SentenceItem,
+  TtsStatusEngine,
+} from '../../shared/types.js';
 import type { QuickTranslationState } from '../hooks/useQuickTranslation.js';
 
 interface GrammarPanelProps {
@@ -41,9 +47,17 @@ interface GrammarPanelProps {
   // Speech props
   speechSupported: boolean;
   engineLabel?: string;
+  actualEngine?: TtsStatusEngine;
+  isLoadingAudio?: boolean;
+  lastFallbackReason?: string | null;
+  onRetryNeural?: () => void;
   voices: SpeechSynthesisVoice[];
   selectedVoiceURI: string;
   onSelectVoice: (uri: string) => void;
+  voiceOptions?: Array<{ id: string; label: string }>;
+  voiceSelectorLabel?: string;
+  selectedEngineVoice?: string;
+  onSelectEngineVoice?: (voiceId: string) => void;
   rate: number;
   onChangeRate: (rate: number) => void;
   isSpeaking: boolean;
@@ -80,9 +94,17 @@ export function GrammarPanel({
   bookmarkedKeys,
   speechSupported,
   engineLabel,
+  actualEngine,
+  isLoadingAudio,
+  lastFallbackReason,
+  onRetryNeural,
   voices,
   selectedVoiceURI,
   onSelectVoice,
+  voiceOptions,
+  voiceSelectorLabel,
+  selectedEngineVoice,
+  onSelectEngineVoice,
   rate,
   onChangeRate,
   isSpeaking,
@@ -152,8 +174,20 @@ export function GrammarPanel({
             <Volume2 className="h-4 w-4 shrink-0 text-amber-700" />
             <span className="truncate">语音同步朗读</span>
             {engineLabel && (
-              <span className="shrink-0 rounded bg-amber-100/80 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  actualEngine === 'browser' && lastFallbackReason
+                    ? 'bg-rose-100/90 text-rose-800'
+                    : 'bg-amber-100/80 text-amber-900'
+                }`}
+              >
                 {engineLabel}
+              </span>
+            )}
+            {isLoadingAudio && (
+              <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-normal text-stone-500">
+                <Loader2 className="h-3 w-3 animate-spin text-amber-700" />
+                合成中
               </span>
             )}
           </div>
@@ -220,33 +254,94 @@ export function GrammarPanel({
               )}
             </div>
 
-            {voices.length > 0 && (
+            {((voiceOptions && voiceOptions.length > 0 && onSelectEngineVoice) ||
+              voices.length > 0) && (
               <div className="pt-0.5">
                 <button
                   type="button"
+                  aria-expanded={showVoices}
                   onClick={() => setShowVoices((v) => !v)}
                   className="inline-flex items-center gap-1 text-[11px] font-medium text-stone-500 hover:text-stone-800"
                 >
-                  <span>音色选择</span>
+                  <span>{voiceSelectorLabel || '音色选择'}</span>
                   {showVoices ? (
                     <ChevronUp className="h-3 w-3" />
                   ) : (
                     <ChevronDown className="h-3 w-3" />
                   )}
                 </button>
-                {showVoices && (
-                  <select
-                    value={selectedVoiceURI}
-                    onChange={(e) => onSelectVoice(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-600 outline-none focus:border-amber-500"
+                {showVoices &&
+                  (voiceOptions && voiceOptions.length > 0 && onSelectEngineVoice ? (
+                    <select
+                      aria-label={voiceSelectorLabel || '音色选择'}
+                      value={selectedEngineVoice || voiceOptions[0].id}
+                      onChange={(e) => onSelectEngineVoice(e.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-600 outline-none focus:border-amber-500"
+                    >
+                      {voiceOptions.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.label}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <select
+                      aria-label={voiceSelectorLabel || '浏览器音色选择'}
+                      value={selectedVoiceURI}
+                      onChange={(e) => onSelectVoice(e.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-stone-200 bg-white px-2 py-1 text-[11px] text-stone-600 outline-none focus:border-amber-500"
+                    >
+                      {voices.map((v) => (
+                        <option key={v.voiceURI} value={v.voiceURI}>
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                    </select>
+                  ))}
+              </div>
+            )}
+
+            {isLoadingAudio && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="flex items-center gap-1.5 rounded-lg border border-stone-200 bg-white/90 px-2.5 py-1.5 text-[11px] text-stone-600"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-amber-700" />
+                <span>正在合成高清人声…（首次或网络波动时可能自动切至离线高清）</span>
+              </div>
+            )}
+
+            {(lastFallbackReason ||
+              (actualEngine === 'browser' && engineLabel?.includes('降级'))) && (
+              <div
+                role="status"
+                className="rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-2 text-[11px] leading-relaxed text-amber-950"
+              >
+                <div className="flex items-start gap-1.5">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                  <span className="min-w-0 flex-1 break-words">
+                    {lastFallbackReason || '高清语音暂时不可用，已切换至浏览器离线语音'}
+                  </span>
+                </div>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {onRetryNeural && (
+                    <button
+                      type="button"
+                      onClick={onRetryNeural}
+                      className="rounded-md bg-amber-700 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-amber-800"
+                    >
+                      重试高清语音
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-100"
                   >
-                    {voices.map((v) => (
-                      <option key={v.voiceURI} value={v.voiceURI}>
-                        {v.name} ({v.lang})
-                      </option>
-                    ))}
-                  </select>
-                )}
+                    去设置诊断
+                  </button>
+                </div>
               </div>
             )}
           </div>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, safeStorage, shell, webContents } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, safeStorage, session, shell, webContents } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -50,8 +50,50 @@ function resolveActiveDesktopDataDir() {
   );
 }
 
+/** 解析 Electron 系统级代理配置（供内嵌后端 Edge TTS 穿透本机代理），不覆盖用户显式设置的环境变量。 */
+async function resolveSystemProxyForBackend() {
+  const hasExplicitEnv = Boolean(
+    process.env.SYNTAXDESK_PROXY ||
+      process.env.HTTPS_PROXY ||
+      process.env.https_proxy ||
+      process.env.HTTP_PROXY ||
+      process.env.http_proxy ||
+      process.env.ALL_PROXY ||
+      process.env.all_proxy
+  );
+  if (hasExplicitEnv || process.env.SYNTAXDESK_SYSTEM_PROXY) {
+    return;
+  }
+  try {
+    const pac = await session.defaultSession.resolveProxy('https://speech.platform.bing.com');
+    if (typeof pac !== 'string' || !pac.trim()) return;
+    for (const rawEntry of pac.split(';')) {
+      const entry = rawEntry.trim();
+      if (!entry || /^DIRECT$/i.test(entry)) continue;
+      const match = entry.match(/^(PROXY|HTTPS|SOCKS5|SOCKS)\s+([^\s;]+)$/i);
+      if (!match) continue;
+      const directive = match[1].toUpperCase();
+      const endpoint = match[2].trim();
+      if (!endpoint) continue;
+      if (directive === 'SOCKS5' || directive === 'SOCKS') {
+        process.env.SYNTAXDESK_SYSTEM_PROXY = `socks5h://${endpoint}`;
+        return;
+      }
+      if (directive === 'HTTPS') {
+        process.env.SYNTAXDESK_SYSTEM_PROXY = `https://${endpoint}`;
+        return;
+      }
+      process.env.SYNTAXDESK_SYSTEM_PROXY = `http://${endpoint}`;
+      return;
+    }
+  } catch {
+    // 系统代理解析失败时静默回退给后端自行探测（如 macOS scutil）或直连
+  }
+}
+
 /** 在桌面独立打包模式下启动内嵌 Hono 后端与静态前端托管服务，并接入系统钥匙串加密。 */
 async function startEmbeddedBackend() {
+  await resolveSystemProxyForBackend();
   const defaultDataDir = path.join(app.getPath('userData'), 'data');
   process.env.SYNTAXDESK_STORAGE_CONFIG_PATH = getDesktopStorageConfigPath();
   process.env.SYNTAXDESK_DEFAULT_DATA_DIR = defaultDataDir;

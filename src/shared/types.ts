@@ -22,7 +22,89 @@ export type OcrMode = 'mac_vision' | 'cloud_vlm';
 
 export type HybridTtsEngine = 'edge' | 'browser';
 
-export type TtsStatusEngine = 'edge' | 'cloud_openai' | 'browser';
+export type CloudTtsProvider = 'openai' | 'gemini';
+
+export type TtsStatusEngine =
+  | 'edge'
+  | 'cloud_openai'
+  | 'cloud_gemini'
+  | 'mac_neural'
+  | 'browser';
+
+export type TtsErrorCode =
+  | 'EMPTY_TEXT'
+  | 'EDGE_NETWORK'
+  | 'EDGE_TIMEOUT'
+  | 'EDGE_BAD_AUDIO'
+  | 'CLOUD_NOT_CONFIGURED'
+  | 'CLOUD_UNSUPPORTED_ENDPOINT'
+  | 'CLOUD_KEY_ORIGIN_MISMATCH'
+  | 'CLOUD_INVALID_URL'
+  | 'CLOUD_HTTP_ERROR'
+  | 'CLOUD_BAD_AUDIO'
+  | 'MAC_UNAVAILABLE'
+  | 'MAC_SYNTH_FAILED'
+  | 'ALL_ENGINES_FAILED';
+
+/** 单个 TTS 语音主播选项。 */
+export interface TtsVoiceOption {
+  id: string;
+  label: string;
+  accent: string;
+  gender?: 'female' | 'male';
+  quality?: 'neural' | 'enhanced' | 'premium';
+  provider?: 'edge' | 'cloud_openai' | 'cloud_gemini' | 'mac_neural';
+}
+
+/** 脱敏后的系统代理探测摘要信息。 */
+export interface TtsProxyInfo {
+  enabled: boolean;
+  source: 'env' | 'electron' | 'macos_scutil' | 'none';
+  protocol: 'http' | 'https' | 'socks5' | null;
+  endpoint: string | null;
+  maskedUrl: string | null;
+}
+
+/** GET /api/tts/voices 响应结构（保留 edgeVoices 与 cloudVoices 兼容既有调用）。 */
+export interface TtsVoicesResponse {
+  edgeVoices: TtsVoiceOption[];
+  cloudVoices: TtsVoiceOption[];
+  cloudOpenAiVoices: TtsVoiceOption[];
+  cloudGeminiVoices: TtsVoiceOption[];
+  macEnhancedVoices: TtsVoiceOption[];
+  proxy: TtsProxyInfo;
+}
+
+/** 单个引擎的语音体检项结果。 */
+export interface TtsDiagnoseCheck {
+  engine: Exclude<TtsStatusEngine, 'browser'>;
+  label: string;
+  status: 'ok' | 'warn' | 'error' | 'unavailable';
+  latencyMs?: number;
+  message: string;
+  hint?: string;
+}
+
+/** POST /api/tts/diagnose 响应结构。 */
+export interface TtsDiagnoseResult {
+  ok: boolean;
+  checkedAt: string;
+  proxy: TtsProxyInfo;
+  checks: TtsDiagnoseCheck[];
+  macEnhancedVoices: TtsVoiceOption[];
+  cache: {
+    fileCount: number;
+    totalBytes: number;
+  };
+  cloudConfigWarning?: string;
+}
+
+/** POST /api/tts/speak 失败时的结构化错误载荷。 */
+export interface TtsSpeakErrorPayload {
+  error: string;
+  errorCode: TtsErrorCode;
+  fallback: 'browser';
+}
 
 export interface DocumentChapter {
   id: string;
@@ -221,10 +303,14 @@ export interface AppSettings {
   ocrMode: OcrMode;
   hybridTtsEngine: HybridTtsEngine;
   edgeTtsVoice: string;
+  cloudTtsProvider?: CloudTtsProvider;
   cloudTtsBaseUrl: string;
   cloudTtsApiKey: string;
   cloudTtsModel: string;
   cloudTtsVoice: string;
+  geminiTtsVoice?: string;
+  ttsFallbackToCloud?: boolean;
+  macTtsVoice?: string;
   shortcutToggleNotes: string;
   shortcutToggleSidebars?: string;
   shortcutToggleLeftSidebar?: string;

@@ -20,11 +20,40 @@ import type {
   StorageInfo,
   StorageSwitchResult,
   TermGlossaryItem,
+  TtsDiagnoseResult,
+  TtsErrorCode,
+  TtsSpeakErrorPayload,
+  TtsStatusEngine,
+  TtsVoicesResponse,
   UpdateCheckResult,
   UpdateDownloadStatus,
   VocabFilterLevel,
   VocabItem,
 } from '../shared/types.js';
+
+/** 语音合成接口错误，携带服务端返回的结构化错误码与 HTTP 状态。 */
+export class TtsApiError extends Error {
+  errorCode?: TtsErrorCode;
+  status?: number;
+
+  /** 创建带有可选错误码与状态码的 TTS 接口错误实例。 */
+  constructor(message: string, errorCode?: TtsErrorCode, status?: number) {
+    super(message);
+    this.name = 'TtsApiError';
+    this.errorCode = errorCode;
+    this.status = status;
+  }
+}
+
+/** 安全解码 HTTP 响应头中的 URI 编码文本，异常时回落原值。 */
+function safeDecodeHeader(raw: string | null): string {
+  if (!raw) return '';
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
 
 /** 通用 JSON 请求辅助函数，统一解析服务端错误消息。 */
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -602,35 +631,64 @@ export const api = {
     });
   },
 
-  /** 获取支持的 Edge 与云端英文语音音色列表。 */
+  /** 获取支持的 Edge、云端 OpenAI/Gemini 与 macOS 高清离线英文语音音色列表。 */
   getTtsVoices() {
-    return requestJson<{
-      edgeVoices: Array<{ id: string; label: string; accent: string }>;
-      cloudVoices: Array<{ id: string; label: string; accent: string }>;
-    }>('/api/tts/voices');
+    return requestJson<TtsVoicesResponse>('/api/tts/voices');
   },
 
-  /** 调用服务端神经语音接口合成朗读 MP3 音频流。 */
-  async speakNeural(payload: {
-    text: string;
-    engine?: 'edge' | 'cloud_openai';
-    voice?: string;
-    settingsOverride?: Partial<AppSettings>;
-  }): Promise<{ blob: Blob; engine: string; cached: boolean }> {
+  /** 调用服务端神经语音接口合成朗读音频流（日常朗读不传含明文 Key 的覆写配置）。 */
+  async speakNeural(
+    payload: {
+      text: string;
+      engine?: Exclude<TtsStatusEngine, 'browser'>;
+      voice?: string;
+      rate?: number;
+      forceRetry?: boolean;
+      settingsOverride?: Partial<AppSettings>;
+    },
+    signal?: AbortSignal
+  ): Promise<{
+    blob: Blob;
+    engine: Exclude<TtsStatusEngine, 'browser'>;
+    voice: string;
+    cached: boolean;
+    fallbackReason?: string;
+    contentType: string;
+  }> {
     const res = await fetch('/api/tts/speak', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
     });
     if (!res.ok) {
-      const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errJson.error || `TTS HTTP ${res.status}`);
+      const errJson = (await res.json().catch(() => ({}))) as Partial<TtsSpeakErrorPayload>;
+      throw new TtsApiError(
+        errJson.error || `语音合成失败（HTTP ${res.status}）`,
+        errJson.errorCode,
+        res.status
+      );
     }
+    const blob = await res.blob();
+    const rawEngine = res.headers.get('X-TTS-Engine') || payload.engine || 'edge';
+    const fallbackReason = safeDecodeHeader(res.headers.get('X-TTS-Fallback-Reason'));
     return {
-      blob: await res.blob(),
-      engine: res.headers.get('X-TTS-Engine') || 'edge',
+      blob,
+      engine: rawEngine as Exclude<TtsStatusEngine, 'browser'>,
+      voice: safeDecodeHeader(res.headers.get('X-TTS-Voice')),
       cached: res.headers.get('X-TTS-Cached') === '1',
+      fallbackReason: fallbackReason || undefined,
+      contentType: res.headers.get('Content-Type') || blob.type || 'audio/mpeg',
     };
+  },
+
+  /** 触发服务端语音链路诊断（代理探测、Edge 特殊句实测、云端体检、macOS 离线声线与缓存）。 */
+  diagnoseTts(settingsOverride?: Partial<AppSettings>) {
+    return requestJson<TtsDiagnoseResult>('/api/tts/diagnose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settingsOverride ?? {}),
+    });
   },
 
   /** 检查 GitHub Releases 是否有更新版本并匹配当前平台安装包。 */

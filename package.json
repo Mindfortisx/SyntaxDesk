@@ -97,6 +97,10 @@
       {
         "from": "scripts/mac-pdf-ocr.swift",
         "to": "scripts/mac-pdf-ocr.swift"
+      },
+      {
+        "from": "scripts/mac-tts.swift",
+        "to": "scripts/mac-tts.swift"
       }
     ],
     "npmRebuild": false,
