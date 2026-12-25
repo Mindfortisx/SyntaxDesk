@@ -6,3 +6,9 @@ allowBuilds:
   electron: true
   msedge-tts: true
   electron-winstaller: false
+
+overrides:
+  hono: '>=4.13.26 <5'
+  axios: '>=1.22.0 <2'
+  css-what: '>=8.1.0 <9'
+  domutils: '>=4.1.0 <5'
