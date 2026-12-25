@@ -48,6 +48,16 @@ async function buildServer() {
   const workerDest = path.join(outDir, 'pdf.worker.mjs');
   await fs.copyFile(workerSrc, workerDest);
 
+  // 将 pdfjs-dist 离线 cmaps 与开源 standard_fonts 复制到 dist/client/pdfjs（不触碰 src/public/build）
+  const pdfjsRoot = path.join(rootDir, 'node_modules', 'pdfjs-dist');
+  const clientPdfjsDir = path.join(rootDir, 'dist', 'client', 'pdfjs');
+  for (const assetDir of ['cmaps', 'standard_fonts']) {
+    const srcDir = path.join(pdfjsRoot, assetDir);
+    const destDir = path.join(clientPdfjsDir, assetDir);
+    await fs.rm(destDir, { recursive: true, force: true });
+    await fs.cp(srcDir, destDir, { recursive: true });
+  }
+
   console.log('[SyntaxDesk Build] 后端单文件打包完成:', path.relative(rootDir, outFile));
 }
 

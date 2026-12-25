@@ -139,13 +139,20 @@ export function LibraryView({
     }
   };
 
-  /** 按文档来源类型返回展示徽章文案与配色类名。 */
-  const sourceBadge = (sourceType: DocumentSummary['sourceType']) => {
-    switch (sourceType) {
+  /** 按文档来源类型与文件格式返回展示徽章文案与配色类名。 */
+  const sourceBadge = (doc: DocumentSummary) => {
+    switch (doc.sourceType) {
       case 'url':
         return { label: '网页', cls: 'bg-sky-100 text-sky-800' };
-      case 'file':
+      case 'file': {
+        const ext = (doc.originalFileExt || doc.sourceRef.match(/\.[a-z0-9]+$/i)?.[0] || '').toLowerCase();
+        if (ext === '.pdf') return { label: 'PDF', cls: 'bg-rose-100 text-rose-800' };
+        if (ext === '.docx') return { label: 'DOCX', cls: 'bg-blue-100 text-blue-800' };
+        if (ext === '.epub') return { label: 'EPUB', cls: 'bg-purple-100 text-purple-800' };
+        if (ext === '.md' || ext === '.markdown') return { label: 'MD', cls: 'bg-emerald-100 text-emerald-800' };
+        if (ext === '.html' || ext === '.htm') return { label: 'HTML', cls: 'bg-teal-100 text-teal-800' };
         return { label: '文件', cls: 'bg-emerald-100 text-emerald-800' };
+      }
       case 'sample':
         return { label: '示范', cls: 'bg-amber-100 text-amber-800' };
       default:
@@ -358,9 +365,12 @@ export function LibraryView({
                     点击选择或拖入本地文件
                   </p>
                   <p className="mt-1 text-xs text-stone-500">
-                    支持 <span className="font-mono">.pdf</span>（含扫描件 OCR）/ <span className="font-mono">.docx</span> /{' '}
+                    支持 <span className="font-mono">.pdf</span>（原版高清 + 框选识图 OCR）/ <span className="font-mono">.docx</span> /{' '}
                     <span className="font-mono">.epub</span> / <span className="font-mono">.md</span> /{' '}
                     <span className="font-mono">.txt</span> / <span className="font-mono">.html</span>
+                  </p>
+                  <p className="mt-1 text-[11px] text-amber-700/90">
+                    上传后默认保留原文档版面阅读，可随时一键切换「纯净精读」
                   </p>
                   <input
                     type="file"
@@ -453,7 +463,7 @@ export function LibraryView({
           ) : (
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 2xl:grid-cols-3">
               {filteredDocuments.map((doc) => {
-                const badge = sourceBadge(doc.sourceType);
+                const badge = sourceBadge(doc);
                 const isWebDoc = doc.sourceType === 'url';
                 const webPoint = isWebDoc ? docWebMap?.[doc.id] : undefined;
                 const visitedCount = webPoint?.visitedUrls?.length ?? (webPoint?.url ? 1 : 0);

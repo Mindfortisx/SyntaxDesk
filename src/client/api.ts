@@ -14,6 +14,7 @@ import type {
   ReadingSession,
   RegionOcrRequest,
   RegionOcrResult,
+  RenderedOriginalResponse,
   ReviewRating,
   ReviewStats,
   SentenceItem,
@@ -220,6 +221,36 @@ export const api = {
       throw new Error(data.error || `文件导入失败（HTTP ${res.status}）`);
     }
     return { document: data.document, notice: data.notice };
+  },
+
+  /** 返回指定文档原始二进制文件流 URL（供 PDF.js Range 加载）。 */
+  getDocumentRawUrl(id: string) {
+    return `/api/documents/${encodeURIComponent(id)}/raw`;
+  },
+
+  /** 获取 DOCX / EPUB / HTML / Markdown / TXT 保真渲染后的安全 HTML 内容。 */
+  getRenderedOriginal(id: string) {
+    return requestJson<RenderedOriginalResponse>(
+      `/api/documents/${encodeURIComponent(id)}/rendered-original`
+    );
+  },
+
+  /** 为历史文档补绑本地原始文件以启用原文档阅读（保留原有段落与笔记）。 */
+  async attachOriginalFile(id: string, file: File) {
+    const form = new FormData();
+    form.append('file', file);
+    const res = await fetch(`/api/documents/${encodeURIComponent(id)}/attach-original`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      document?: DocumentDetail;
+    };
+    if (!res.ok || !data.document) {
+      throw new Error(data.error || `关联原文件失败（HTTP ${res.status}）`);
+    }
+    return { document: data.document };
   },
 
   /** 调用本地 ECDICT 词典提取指定句子集合的核心生词。 */

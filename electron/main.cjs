@@ -342,6 +342,23 @@ function createMainWindow(startUrl) {
     webPreferences.nodeIntegration = false;
   });
 
+  // 拦截主窗口 target="_blank" 外链：仅放行 http/https/mailto 交由系统浏览器打开
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(String(url || '').trim());
+      if (
+        parsed.protocol === 'https:' ||
+        parsed.protocol === 'http:' ||
+        parsed.protocol === 'mailto:'
+      ) {
+        shell.openExternal(parsed.toString()).catch(() => {});
+      }
+    } catch {
+      // 忽略无效 URL 或危险协议
+    }
+    return { action: 'deny' };
+  });
+
   win.loadURL(startUrl);
 
   const isSmoke =

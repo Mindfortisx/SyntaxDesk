@@ -11,6 +11,7 @@ import {
   validateDataDirPath,
   writeConfiguredDataDir,
 } from '../paths.js';
+import { copyUploadsDirectory } from './originalFiles.js';
 import { stripSettingSecrets } from './secretStore.js';
 
 const MAGIC_HEADER = Buffer.from('SDBK1\0\0\0', 'ascii');
@@ -566,6 +567,7 @@ export function switchStorageDirectory(
       throw new Error('目标目录中已存在 syntaxdesk.db，为防覆盖请改选「挂接已有库」或选择空目录。');
     }
     createSanitizedSnapshot(db, targetDbPath, { keepSecrets: true });
+    copyUploadsDirectory(resolvedCurrent, resolvedTarget);
   } else {
     if (!fs.existsSync(targetDbPath)) {
       throw new Error('目标目录中未找到 syntaxdesk.db，无法挂接已有库。');

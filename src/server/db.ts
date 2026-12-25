@@ -120,6 +120,9 @@ export function createDatabase(dbPath: string): DatabaseSync {
       progress_ratio REAL NOT NULL DEFAULT 0,
       last_sentence_id TEXT,
       last_scroll_y REAL NOT NULL DEFAULT 0,
+      original_file_name TEXT NOT NULL DEFAULT '',
+      original_file_ext TEXT NOT NULL DEFAULT '',
+      original_file_mime TEXT NOT NULL DEFAULT '',
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -219,6 +222,15 @@ export function createDatabase(dbPath: string): DatabaseSync {
   }
   if (!docColumns.some((col) => col.name === 'last_scroll_y')) {
     db.exec(`ALTER TABLE documents ADD COLUMN last_scroll_y REAL NOT NULL DEFAULT 0`);
+  }
+  if (!docColumns.some((col) => col.name === 'original_file_name')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN original_file_name TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!docColumns.some((col) => col.name === 'original_file_ext')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN original_file_ext TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!docColumns.some((col) => col.name === 'original_file_mime')) {
+    db.exec(`ALTER TABLE documents ADD COLUMN original_file_mime TEXT NOT NULL DEFAULT ''`);
   }
 
   const bmColumns = db.prepare('PRAGMA table_info(bookmarks)').all() as Array<{ name: string }>;
@@ -348,6 +360,9 @@ export function insertDocument(
     sourceRef?: string;
     blocks: DocumentBlock[];
     chapters?: DocumentChapter[];
+    originalFileName?: string;
+    originalFileExt?: string;
+    originalFileMime?: string;
   }
 ): DocumentDetail {
   const id = input.id ?? crypto.randomUUID();
@@ -356,12 +371,17 @@ export function insertDocument(
   const sentenceCount = countSentences(input.blocks);
   const sourceRef = input.sourceRef ?? '';
   const chapters = input.chapters ?? [];
+  const originalFileName = input.originalFileName ?? '';
+  const originalFileExt = input.originalFileExt ?? '';
+  const originalFileMime = input.originalFileMime ?? '';
 
   db.prepare(
     `INSERT INTO documents (
       id, title, source_type, source_ref, blocks_json, chapters_json, word_count, sentence_count,
-      progress_ratio, last_sentence_id, last_scroll_y, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?)`
+      progress_ratio, last_sentence_id, last_scroll_y,
+      original_file_name, original_file_ext, original_file_mime,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.title,
@@ -371,6 +391,9 @@ export function insertDocument(
     JSON.stringify(chapters),
     wordCount,
     sentenceCount,
+    originalFileName,
+    originalFileExt,
+    originalFileMime,
     now,
     now
   );
@@ -387,6 +410,9 @@ export function insertDocument(
     progressRatio: 0,
     lastSentenceId: null,
     lastScrollY: 0,
+    originalFileName,
+    originalFileExt,
+    originalFileMime,
     createdAt: now,
     updatedAt: now,
   };
@@ -397,7 +423,9 @@ export function listDocuments(db: DatabaseSync): DocumentSummary[] {
   const rows = db
     .prepare(
       `SELECT id, title, source_type, source_ref, word_count, sentence_count,
-              progress_ratio, last_sentence_id, last_scroll_y, created_at, updated_at
+              progress_ratio, last_sentence_id, last_scroll_y,
+              original_file_name, original_file_ext, original_file_mime,
+              created_at, updated_at
        FROM documents
        ORDER BY updated_at DESC`
     )
@@ -413,6 +441,9 @@ export function listDocuments(db: DatabaseSync): DocumentSummary[] {
     progressRatio: Number(r.progress_ratio ?? 0),
     lastSentenceId: r.last_sentence_id ? String(r.last_sentence_id) : null,
     lastScrollY: Number(r.last_scroll_y ?? 0),
+    originalFileName: String(r.original_file_name ?? ''),
+    originalFileExt: String(r.original_file_ext ?? ''),
+    originalFileMime: String(r.original_file_mime ?? ''),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   }));
@@ -423,7 +454,9 @@ export function getDocumentById(db: DatabaseSync, id: string): DocumentDetail | 
   const r = db
     .prepare(
       `SELECT id, title, source_type, source_ref, blocks_json, chapters_json, word_count, sentence_count,
-              progress_ratio, last_sentence_id, last_scroll_y, created_at, updated_at
+              progress_ratio, last_sentence_id, last_scroll_y,
+              original_file_name, original_file_ext, original_file_mime,
+              created_at, updated_at
        FROM documents WHERE id = ?`
     )
     .get(id) as Record<string, unknown> | undefined;
@@ -448,9 +481,34 @@ export function getDocumentById(db: DatabaseSync, id: string): DocumentDetail | 
     progressRatio: Number(r.progress_ratio ?? 0),
     lastSentenceId: r.last_sentence_id ? String(r.last_sentence_id) : null,
     lastScrollY: Number(r.last_scroll_y ?? 0),
+    originalFileName: String(r.original_file_name ?? ''),
+    originalFileExt: String(r.original_file_ext ?? ''),
+    originalFileMime: String(r.original_file_mime ?? ''),
     createdAt: String(r.created_at),
     updatedAt: String(r.updated_at),
   };
+}
+
+/** 仅更新文档关联的原始文件元信息（保留既有正文块、章节、笔记与收藏记录）。 */
+export function updateDocumentOriginalMeta(
+  db: DatabaseSync,
+  id: string,
+  meta: {
+    originalFileName: string;
+    originalFileExt: string;
+    originalFileMime: string;
+  }
+): DocumentDetail | null {
+  const now = new Date().toISOString();
+  const res = db
+    .prepare(
+      `UPDATE documents
+       SET original_file_name = ?, original_file_ext = ?, original_file_mime = ?, updated_at = ?
+       WHERE id = ?`
+    )
+    .run(meta.originalFileName, meta.originalFileExt, meta.originalFileMime, now, id);
+  if (res.changes === 0) return null;
+  return getDocumentById(db, id);
 }
 
 /** 更新文档阅读进度百分比、最后停留句子 ID 与纵向滚动位置。 */

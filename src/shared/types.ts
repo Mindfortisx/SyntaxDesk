@@ -140,8 +140,28 @@ export interface DocumentSummary {
   progressRatio: number;
   lastSentenceId: string | null;
   lastScrollY?: number;
+  originalFileName?: string;
+  originalFileExt?: string;
+  originalFileMime?: string;
+  hasOriginalFile?: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+/** 保真原文档渲染的单个章节（主要用于 EPUB）。 */
+export interface RenderedOriginalChapter {
+  id: string;
+  title: string;
+  html: string;
+}
+
+/** 保真原文档渲染接口响应结构（覆盖 DOCX / EPUB / HTML / Markdown / TXT）。 */
+export interface RenderedOriginalResponse {
+  format: 'docx' | 'epub' | 'html' | 'markdown' | 'text';
+  title: string;
+  html?: string;
+  chapters?: RenderedOriginalChapter[];
+  warnings?: string[];
 }
 
 export interface DocumentDetail extends DocumentSummary {

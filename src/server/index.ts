@@ -1,5 +1,6 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -16,6 +17,7 @@ import {
 } from './paths.js';
 import type {
   AppSettings,
+  DocumentSummary,
   NoteCreateInput,
   NoteUpdateInput,
   RegionOcrMode,
@@ -50,6 +52,7 @@ import {
   saveSettings,
   updateBookmarkNote,
   updateDocument,
+  updateDocumentOriginalMeta,
   updateDocumentProgress,
   updateNote,
   upsertTermGlossary,
@@ -67,6 +70,16 @@ import {
   parseEpubBuffer,
   parsePdfBuffer,
 } from './services/docParsers.js';
+import {
+  ALLOWED_ORIGINAL_EXTS,
+  deleteOriginalDocumentFile,
+  getMimeForOriginalExt,
+  hasOriginalDocumentFile,
+  renderOriginalDocumentHtml,
+  resolveOriginalFilePath,
+  resolvePdfJsAssetFile,
+  saveOriginalDocumentFile,
+} from './services/originalFiles.js';
 import { recognizeRegionImage } from './services/regionOcr.js';
 import {
   detectLocalOllamaModels,
@@ -224,14 +237,24 @@ export function createApp(
     }
   });
 
+  /** 为文档对象补充原始文件在盘状态标识，便于前端决定默认打开原文档或纯净精读。 */
+  const withOriginalFileFlag = <T extends DocumentSummary>(doc: T): T => ({
+    ...doc,
+    hasOriginalFile: hasOriginalDocumentFile(
+      resolveActiveDataDir(),
+      doc.id,
+      doc.originalFileExt
+    ),
+  });
+
   app.get('/api/documents', (c) => {
-    return c.json({ documents: listDocuments(db) });
+    return c.json({ documents: listDocuments(db).map(withOriginalFileFlag) });
   });
 
   app.get('/api/documents/:id', (c) => {
     const doc = getDocumentById(db, c.req.param('id'));
     if (!doc) return c.json({ error: '文档不存在' }, 404);
-    return c.json({ document: doc });
+    return c.json({ document: withOriginalFileFlag(doc) });
   });
 
   app.patch('/api/documents/:id/progress', async (c) => {
@@ -291,7 +314,7 @@ export function createApp(
         blocks,
       });
       if (!updated) return c.json({ error: '文档不存在' }, 404);
-      return c.json({ document: updated });
+      return c.json({ document: withOriginalFileFlag(updated) });
     } catch (err) {
       const message = err instanceof Error ? err.message : '文档更新失败';
       return c.json({ error: message }, 400);
@@ -299,9 +322,198 @@ export function createApp(
   });
 
   app.delete('/api/documents/:id', (c) => {
-    const ok = deleteDocument(db, c.req.param('id'));
+    const id = c.req.param('id');
+    const existing = getDocumentById(db, id);
+    const ok = deleteDocument(db, id);
     if (!ok) return c.json({ error: '文档不存在' }, 404);
+    deleteOriginalDocumentFile(resolveActiveDataDir(), id, existing?.originalFileExt);
     return c.json({ ok: true });
+  });
+
+  /** 以安全内联响应返回原始文件字节（支持 HTTP Range 分片读取与 HEAD 预检）。 */
+  const serveRawOriginalFile = async (c: {
+    req: { param: (k: string) => string; header: (k: string) => string | undefined; method: string };
+    json: (data: unknown, status?: 404 | 416) => Response;
+  }) => {
+    const id = c.req.param('id');
+    const doc = getDocumentById(db, id);
+    if (!doc || !doc.originalFileExt) {
+      return c.json({ error: '该文档尚未关联原始文件。' }, 404);
+    }
+    const filePath = resolveOriginalFilePath(resolveActiveDataDir(), doc.id, doc.originalFileExt);
+    if (!filePath) {
+      return c.json({ error: '原始文件路径无效。' }, 404);
+    }
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(filePath);
+      if (!stat.isFile()) return c.json({ error: '原始文件不存在。' }, 404);
+    } catch {
+      return c.json({ error: '原始文件不存在或已被移除。' }, 404);
+    }
+
+    const totalSize = stat.size;
+    const mime = doc.originalFileMime || getMimeForOriginalExt(doc.originalFileExt);
+    const baseHeaders: Record<string, string> = {
+      'Content-Type': mime,
+      'Content-Disposition': buildContentDisposition(
+        doc.originalFileName || `${doc.title}${doc.originalFileExt}`
+      ).replace(/^attachment;/i, 'inline;'),
+      'Accept-Ranges': 'bytes',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=3600',
+    };
+
+    const rangeHeader = c.req.header('range');
+    if (rangeHeader) {
+      const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/i);
+      if (!match) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${totalSize}` },
+        });
+      }
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(totalSize - 1, Number(match[2])) : totalSize - 1;
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(end) ||
+        start < 0 ||
+        start >= totalSize ||
+        end < start
+      ) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${totalSize}` },
+        });
+      }
+      const chunkLen = end - start + 1;
+      const headers = {
+        ...baseHeaders,
+        'Content-Length': String(chunkLen),
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+      };
+      if (c.req.method === 'HEAD') {
+        return new Response(null, { status: 206, headers });
+      }
+      const fh = await fsp.open(filePath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(chunkLen);
+        await fh.read(buf, 0, chunkLen, start);
+        return new Response(new Uint8Array(buf), { status: 206, headers });
+      } finally {
+        await fh.close();
+      }
+    }
+
+    const headers = {
+      ...baseHeaders,
+      'Content-Length': String(totalSize),
+    };
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers });
+    }
+    const buf = await fsp.readFile(filePath);
+    return new Response(new Uint8Array(buf), { status: 200, headers });
+  };
+
+  app.get('/api/documents/:id/raw', (c) => serveRawOriginalFile(c));
+  app.on('HEAD', '/api/documents/:id/raw', (c) => serveRawOriginalFile(c));
+
+  app.get('/api/documents/:id/rendered-original', async (c) => {
+    try {
+      const id = c.req.param('id');
+      const doc = getDocumentById(db, id);
+      if (!doc || !doc.originalFileExt) {
+        return c.json({ error: '该文档尚未关联原始文件。' }, 404);
+      }
+      if (doc.originalFileExt.toLowerCase() === '.pdf') {
+        return c.json({ error: 'PDF 文件请通过原版文件流接口 /raw 渲染。' }, 400);
+      }
+      const filePath = resolveOriginalFilePath(resolveActiveDataDir(), doc.id, doc.originalFileExt);
+      if (!filePath || !fs.existsSync(filePath)) {
+        return c.json({ error: '原始文件不存在或已被移除。' }, 404);
+      }
+      const rendered = await renderOriginalDocumentHtml(filePath, doc.originalFileExt, doc.title);
+      return c.json(rendered);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '原文档保真渲染失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.post('/api/documents/:id/attach-original', async (c) => {
+    try {
+      const id = c.req.param('id');
+      const doc = getDocumentById(db, id);
+      if (!doc) {
+        return c.json({ error: '文档不存在' }, 404);
+      }
+      const formData = await c.req.formData();
+      const file = formData.get('file');
+      if (!(file instanceof File)) {
+        return c.json({ error: '请选择要关联的本地原始文件。' }, 400);
+      }
+      const ext = path.extname(file.name).toLowerCase();
+      if (!(ALLOWED_ORIGINAL_EXTS as readonly string[]).includes(ext)) {
+        return c.json(
+          { error: `暂不支持 ${ext || '该'} 文件格式，支持 ${ALLOWED_ORIGINAL_EXTS.join(' / ')}。` },
+          400
+        );
+      }
+      if (file.size > 25 * 1024 * 1024) {
+        return c.json({ error: '文件大小超过 25MB 上限。' }, 400);
+      }
+      const buffer = Buffer.from(await file.arrayBuffer());
+      const dataDir = resolveActiveDataDir();
+      if (doc.originalFileExt && doc.originalFileExt !== ext) {
+        deleteOriginalDocumentFile(dataDir, id, doc.originalFileExt);
+      }
+      saveOriginalDocumentFile(dataDir, id, ext, buffer);
+      const updated = updateDocumentOriginalMeta(db, id, {
+        originalFileName: file.name,
+        originalFileExt: ext,
+        originalFileMime: getMimeForOriginalExt(ext),
+      });
+      if (!updated) {
+        deleteOriginalDocumentFile(dataDir, id, ext);
+        return c.json({ error: '文档不存在' }, 404);
+      }
+      return c.json({ document: withOriginalFileFlag(updated) });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '关联原文件失败';
+      return c.json({ error: message }, 400);
+    }
+  });
+
+  app.get('/api/pdfjs/:kind/:filename', async (c) => {
+    const kind = c.req.param('kind');
+    const filename = c.req.param('filename');
+    if (kind !== 'cmaps' && kind !== 'standard_fonts') {
+      return c.json({ error: '不支持的资源类型' }, 404);
+    }
+    const target = resolvePdfJsAssetFile(kind, filename);
+    if (!target) {
+      return c.json({ error: '资源不存在' }, 404);
+    }
+    const buf = await fsp.readFile(target);
+    const ext = path.extname(target).toLowerCase();
+    const contentType =
+      ext === '.ttf'
+        ? 'font/ttf'
+        : ext === '.bcmap'
+          ? 'application/octet-stream'
+          : ext === '.pfb'
+            ? 'application/octet-stream'
+            : 'text/plain; charset=utf-8';
+    return new Response(new Uint8Array(buf), {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 
   app.post('/api/documents/import-url', async (c) => {
@@ -429,6 +641,9 @@ export function createApp(
   });
 
   app.post('/api/documents/import-file', async (c) => {
+    let savedDocId: string | null = null;
+    let savedExt = '';
+    const dataDir = resolveActiveDataDir();
     try {
       const formData = await c.req.formData();
       const file = formData.get('file');
@@ -437,8 +652,7 @@ export function createApp(
       }
 
       const ext = path.extname(file.name).toLowerCase();
-      const supported = ['.md', '.markdown', '.txt', '.html', '.htm', '.pdf', '.docx', '.epub'];
-      if (!supported.includes(ext)) {
+      if (!(ALLOWED_ORIGINAL_EXTS as readonly string[]).includes(ext)) {
         return c.json(
           { error: `暂不支持 ${ext || '该'} 文件格式，目前支持 .md / .txt / .html / .pdf / .docx / .epub。` },
           400
@@ -451,9 +665,14 @@ export function createApp(
 
       const baseTitle = path.basename(file.name, ext);
       const settings = getSettings(db);
+      const buffer = Buffer.from(await file.arrayBuffer());
+      const docId = crypto.randomUUID();
+      const originalMime = getMimeForOriginalExt(ext);
+      saveOriginalDocumentFile(dataDir, docId, ext, buffer);
+      savedDocId = docId;
+      savedExt = ext;
 
       if (ext === '.pdf' || ext === '.docx' || ext === '.epub') {
-        const buffer = Buffer.from(await file.arrayBuffer());
         const parsed =
           ext === '.pdf'
             ? await parsePdfBuffer(buffer, baseTitle, settings)
@@ -462,16 +681,20 @@ export function createApp(
               : await parseEpubBuffer(buffer, baseTitle);
 
         const doc = insertDocument(db, {
+          id: docId,
           title: parsed.title || baseTitle,
           sourceType: 'file',
           sourceRef: file.name,
           blocks: parsed.blocks,
           chapters: parsed.chapters,
+          originalFileName: file.name,
+          originalFileExt: ext,
+          originalFileMime: originalMime,
         });
-        return c.json({ document: doc, notice: parsed.notice }, 201);
+        return c.json({ document: withOriginalFileFlag(doc), notice: parsed.notice }, 201);
       }
 
-      const content = await file.text();
+      const content = buffer.toString('utf8');
       const parsed =
         ext === '.html' || ext === '.htm'
           ? extractFromHtmlDocument(content, undefined, baseTitle)
@@ -482,13 +705,20 @@ export function createApp(
             );
 
       const doc = insertDocument(db, {
+        id: docId,
         title: parsed.title || baseTitle,
         sourceType: 'file',
         sourceRef: file.name,
         blocks: parsed.blocks,
+        originalFileName: file.name,
+        originalFileExt: ext,
+        originalFileMime: originalMime,
       });
-      return c.json({ document: doc }, 201);
+      return c.json({ document: withOriginalFileFlag(doc) }, 201);
     } catch (err) {
+      if (savedDocId && savedExt) {
+        deleteOriginalDocumentFile(dataDir, savedDocId, savedExt);
+      }
       const message = err instanceof Error ? err.message : '文件解析失败';
       return c.json({ error: message }, 400);
     }

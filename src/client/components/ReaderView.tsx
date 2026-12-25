@@ -1,14 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
   Columns3,
+  FileText,
   Globe,
   Info,
+  Loader2,
   Maximize2,
   Minimize2,
   NotebookPen,
+  Paperclip,
   Pause,
   Pencil,
   Play,
@@ -42,9 +45,14 @@ import { ArticlePane, type TextSelectionPayload } from './ArticlePane.js';
 import { EditDocumentModal } from './EditDocumentModal.js';
 import { GrammarPanel } from './GrammarPanel.js';
 import { NoteDrawer, type NoteDrawerHandle } from './NoteDrawer.js';
+import { RichOriginalPane } from './RichOriginalPane.js';
 import { VocabPanel } from './VocabPanel.js';
 import { WorkbenchLayoutPopover } from './WorkbenchLayoutPopover.js';
 import { WorkbenchStage } from './WorkbenchStage.js';
+
+const LazyPdfDocumentPane = lazy(() =>
+  import('./PdfDocumentPane.js').then((mod) => ({ default: mod.PdfDocumentPane }))
+);
 
 interface ReaderViewProps {
   document: DocumentDetail;
@@ -108,6 +116,52 @@ export function ReaderView({
   const chapters = document.chapters ?? [];
   const hasChapters = chapters.length > 1;
 
+  const originalExt = (document.originalFileExt || '').toLowerCase();
+  const canViewOriginal = Boolean(
+    document.hasOriginalFile && originalExt && originalExt !== '.txt'
+  );
+  const isPdfOriginal = canViewOriginal && originalExt === '.pdf';
+  const isLegacyFileWithoutOriginal =
+    document.sourceType === 'file' &&
+    !document.hasOriginalFile &&
+    /\.(pdf|docx|epub|html?|md|markdown)$/i.test(document.sourceRef);
+
+  const isBookmarkJumpToCleanSentence = Boolean(
+    focusSentenceId &&
+      !focusSentenceId.startsWith('pdf-page:') &&
+      !focusSentenceId.startsWith('rich-ch:')
+  );
+
+  const [viewMode, setViewMode] = useState<'original' | 'clean'>(() =>
+    canViewOriginal && !isBookmarkJumpToCleanSentence ? 'original' : 'clean'
+  );
+  const [originalSentences, setOriginalSentences] = useState<SentenceItem[]>([]);
+  const [originalSourceHint, setOriginalSourceHint] = useState<string>('');
+  const [attachingOriginal, setAttachingOriginal] = useState(false);
+  const attachInputRef = useRef<HTMLInputElement | null>(null);
+  const prevDocIdRef = useRef(document.id);
+  const prevHasOriginalRef = useRef(canViewOriginal);
+
+  useEffect(() => {
+    const docChanged = prevDocIdRef.current !== document.id;
+    const justAttached = !prevHasOriginalRef.current && canViewOriginal;
+    prevDocIdRef.current = document.id;
+    prevHasOriginalRef.current = canViewOriginal;
+
+    if (docChanged) {
+      setOriginalSentences([]);
+      setOriginalSourceHint('');
+      setViewMode(canViewOriginal && !isBookmarkJumpToCleanSentence ? 'original' : 'clean');
+    } else if (justAttached) {
+      setViewMode('original');
+    } else if (!canViewOriginal && viewMode === 'original') {
+      setViewMode('clean');
+    }
+  }, [document.id, canViewOriginal, isBookmarkJumpToCleanSentence, viewMode]);
+
+  const effectiveViewMode: 'original' | 'clean' =
+    canViewOriginal && viewMode === 'original' ? 'original' : 'clean';
+
   const findChapterIndexForSentence = useCallback(
     (sid: string | null): number => {
       if (!sid || !hasChapters) return 0;
@@ -145,6 +199,13 @@ export function ReaderView({
     }
     return list;
   }, [currentChapterBlocks]);
+
+  const activeSentencePool = useMemo<SentenceItem[]>(() => {
+    if (effectiveViewMode === 'original' && originalSentences.length > 0) {
+      return originalSentences;
+    }
+    return chapterSentences;
+  }, [effectiveViewMode, originalSentences, chapterSentences]);
 
   const [filterLevel, setFilterLevel] = useState<VocabFilterLevel>(settings.defaultVocabFilter);
   const [includeMastered, setIncludeMastered] = useState(false);
@@ -297,6 +358,9 @@ export function ReaderView({
 
   useEffect(() => {
     if (focusSentenceId) {
+      if (focusSentenceId.startsWith('pdf-page:') || focusSentenceId.startsWith('rich-ch:')) {
+        return;
+      }
       const target =
         document.blocks
           .flatMap((b) => b.sentences)
@@ -344,9 +408,18 @@ export function ReaderView({
     if (selection) return selection.sentences;
     if (activeSentence) return [activeSentence];
     if (settings.analysisMode === 'selection_only') return [];
+    if (effectiveViewMode === 'original') return originalSentences;
     if (settings.analysisMode === 'scroll_stream') return visibleSentences;
     return chapterSentences;
-  }, [selection, activeSentence, settings.analysisMode, visibleSentences, chapterSentences]);
+  }, [
+    selection,
+    activeSentence,
+    settings.analysisMode,
+    effectiveViewMode,
+    originalSentences,
+    visibleSentences,
+    chapterSentences,
+  ]);
 
   const selectionLabel = useMemo(() => {
     if (selection) {
@@ -357,11 +430,21 @@ export function ReaderView({
     if (activeSentence) {
       return `已选单句（${activeSentence.text.slice(0, 20)}...）`;
     }
+    if (effectiveViewMode === 'original' && originalSourceHint) {
+      return `原文档 · ${originalSourceHint}`;
+    }
     if (settings.analysisMode === 'scroll_stream') {
       return `随滚定位（当前屏幕 ${visibleSentences.length} 句）`;
     }
     return null;
-  }, [selection, activeSentence, settings.analysisMode, visibleSentences.length]);
+  }, [
+    selection,
+    activeSentence,
+    effectiveViewMode,
+    originalSourceHint,
+    settings.analysisMode,
+    visibleSentences.length,
+  ]);
 
   const mergeWithCachedAiWords = useCallback(
     (localList: VocabItem[]): VocabItem[] => {
@@ -432,7 +515,11 @@ export function ReaderView({
       setSelectionGrammar([]);
 
       const pool =
-        settings.analysisMode === 'scroll_stream' ? visibleSentences : chapterSentences;
+        effectiveViewMode === 'original'
+          ? activeSentencePool
+          : settings.analysisMode === 'scroll_stream'
+            ? visibleSentences
+            : chapterSentences;
       const unanalyzed = pool.filter((s) => !grammarMap.has(s.id));
       const sents = forceRefresh
         ? (() => {
@@ -466,6 +553,8 @@ export function ReaderView({
     },
     [
       settings.analysisMode,
+      effectiveViewMode,
+      activeSentencePool,
       visibleSentences,
       chapterSentences,
       grammarMap,
@@ -528,17 +617,17 @@ export function ReaderView({
   );
 
   const analyzedChapterCount = useMemo(
-    () => chapterSentences.filter((s) => grammarMap.has(s.id)).length,
-    [chapterSentences, grammarMap]
+    () => activeSentencePool.filter((s) => grammarMap.has(s.id)).length,
+    [activeSentencePool, grammarMap]
   );
 
   const topBatchLabel = useMemo(() => {
-    if (chapterSentences.length === 0 || analyzedChapterCount === 0) return 'AI 精析前5句';
-    if (analyzedChapterCount < chapterSentences.length) {
-      return `AI 精析下5句 (${analyzedChapterCount}/${chapterSentences.length})`;
+    if (activeSentencePool.length === 0 || analyzedChapterCount === 0) return 'AI 精析前5句';
+    if (analyzedChapterCount < activeSentencePool.length) {
+      return `AI 精析下5句 (${analyzedChapterCount}/${activeSentencePool.length})`;
     }
-    return `本章已析 (${analyzedChapterCount}/${chapterSentences.length})`;
-  }, [chapterSentences.length, analyzedChapterCount]);
+    return `${effectiveViewMode === 'original' ? '当前已析' : '本章已析'} (${analyzedChapterCount}/${activeSentencePool.length})`;
+  }, [activeSentencePool.length, analyzedChapterCount, effectiveViewMode]);
 
   // Mode: scroll_stream — background queue for visible unanalyzed sentences
   const llmConfigured = hasConfiguredLlmKey(settings);
@@ -725,16 +814,43 @@ export function ReaderView({
     chapterSentences.length,
   ]);
 
-  /** 将划选英文原文作为引用块摘录到底部本文笔记。 */
-  const handleQuoteSelection = (text: string) => {
+  /** 将划选英文原文作为引用块摘录到底部本文笔记（支持附带页码或章节来源标注）。 */
+  const handleQuoteSelection = (text: string, sourceHint?: string) => {
+    const titleWithHint = sourceHint ? `${document.title} · ${sourceHint}` : document.title;
     noteDrawerRef.current?.appendSnippet(
       formatQuoteSnippet({
         text,
-        documentTitle: document.title,
+        documentTitle: titleWithHint,
         sourceUrl: docSourceUrl,
       }),
       '已摘录原文到笔记'
     );
+  };
+
+  /** 将 PDF 区域识图生成的 Markdown 片段插入底部本文笔记。 */
+  const handleInsertOcrToNote = (markdown: string, modeLabel: string, pageNumber: number) => {
+    noteDrawerRef.current?.appendSnippet(
+      markdown,
+      `已将第 ${pageNumber} 页「${modeLabel}」插入笔记`
+    );
+  };
+
+  /** 为升级前导入的历史文档补绑本地原始文件，补绑完成后自动切至原文档视图。 */
+  const handleAttachOriginalFile = async (file: File | undefined) => {
+    if (!file) return;
+    setAttachingOriginal(true);
+    setGrammarError(null);
+    try {
+      const { document: updated } = await api.attachOriginalFile(document.id, file);
+      await onDocumentUpdated(updated);
+      setViewMode('original');
+      handleRestoredPosition('已成功关联原文件，已切换至原文档视图');
+    } catch (err) {
+      setGrammarError(err instanceof Error ? err.message : '关联原文件失败');
+    } finally {
+      setAttachingOriginal(false);
+      if (attachInputRef.current) attachInputRef.current.value = '';
+    }
   };
 
   /** 将选中文本及其免 AI 即时译文一并摘录到底部本文笔记。 */
@@ -895,15 +1011,85 @@ export function ReaderView({
           <span className="hidden shrink-0 text-xs text-stone-400 sm:inline">
             {document.wordCount} 词 · {document.sentenceCount} 句
           </span>
-          <button
-            type="button"
-            onClick={() => setShowEditModal(true)}
-            title="编辑当前文档标题或正文"
-            className="flex shrink-0 items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-xs text-stone-600 hover:bg-stone-100 hover:text-stone-900"
-          >
-            <Pencil className="h-3 w-3" />
-            编辑
-          </button>
+          {canViewOriginal && (
+            <div
+              className="flex shrink-0 items-center rounded-lg border border-stone-200 bg-stone-100 p-0.5 text-xs"
+              role="group"
+              aria-label="阅读视图切换"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setSelection(null);
+                  setSelectionGrammar([]);
+                  setActiveSentence(null);
+                  setViewMode('original');
+                }}
+                className={`flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                  effectiveViewMode === 'original'
+                    ? 'bg-white text-stone-900 shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                <FileText className="h-3 w-3" />
+                原文档
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelection(null);
+                  setSelectionGrammar([]);
+                  setActiveSentence(null);
+                  setViewMode('clean');
+                }}
+                className={`flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition ${
+                  effectiveViewMode === 'clean'
+                    ? 'bg-white text-stone-900 shadow-xs'
+                    : 'text-stone-600 hover:text-stone-900'
+                }`}
+              >
+                纯净精读
+              </button>
+            </div>
+          )}
+
+          {isLegacyFileWithoutOriginal && (
+            <>
+              <input
+                ref={attachInputRef}
+                type="file"
+                accept=".pdf,.docx,.epub,.html,.htm,.md,.markdown"
+                className="hidden"
+                onChange={(e) => void handleAttachOriginalFile(e.target.files?.[0])}
+              />
+              <button
+                type="button"
+                disabled={attachingOriginal}
+                onClick={() => attachInputRef.current?.click()}
+                title="此为旧版本导入的文档，重新选择本地原文件后即可启用原文档阅读（保留全部笔记与生词）"
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-60"
+              >
+                {attachingOriginal ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Paperclip className="h-3 w-3" />
+                )}
+                关联原文件
+              </button>
+            </>
+          )}
+
+          {effectiveViewMode === 'clean' && (
+            <button
+              type="button"
+              onClick={() => setShowEditModal(true)}
+              title="编辑当前文档标题或正文"
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-stone-200 px-2 py-1 text-xs text-stone-600 hover:bg-stone-100 hover:text-stone-900"
+            >
+              <Pencil className="h-3 w-3" />
+              编辑
+            </button>
+          )}
           {onSwitchToWebView && /^https?:\/\//i.test(document.sourceRef) && (
             <button
               type="button"
@@ -1054,7 +1240,7 @@ export function ReaderView({
           <button
             type="button"
             onClick={() =>
-              speech.isSpeaking ? speech.stop() : speech.speakSentences(chapterSentences, 0)
+              speech.isSpeaking ? speech.stop() : speech.speakSentences(activeSentencePool, 0)
             }
             className="hidden items-center gap-1 rounded-lg bg-stone-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-stone-800 md:flex"
           >
@@ -1066,7 +1252,13 @@ export function ReaderView({
             ) : (
               <>
                 <Play className="h-3 w-3" />
-                {hasChapters ? '朗读本章' : '全文连读'}
+                {effectiveViewMode === 'original'
+                  ? isPdfOriginal
+                    ? '朗读本页'
+                    : '朗读当前'
+                  : hasChapters
+                    ? '朗读本章'
+                    : '全文连读'}
               </>
             )}
           </button>
@@ -1075,8 +1267,8 @@ export function ReaderView({
             type="button"
             disabled={
               grammarLoading ||
-              chapterSentences.length === 0 ||
-              analyzedChapterCount >= chapterSentences.length
+              activeSentencePool.length === 0 ||
+              analyzedChapterCount >= activeSentencePool.length
             }
             onClick={() => runChapterBatchAnalysis(false)}
             className="hidden items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-55 lg:flex"
@@ -1107,10 +1299,10 @@ export function ReaderView({
       )}
 
       {/* Optional Chapter / Pre-analyze / Import Notice Strip */}
-      {(hasChapters || settings.analysisMode === 'full_preanalyze' || importNotice || restoredNotice || (settings.analysisMode === 'scroll_stream' && !llmConfigured)) && (
+      {((effectiveViewMode === 'clean' && hasChapters) || settings.analysisMode === 'full_preanalyze' || importNotice || restoredNotice || (settings.analysisMode === 'scroll_stream' && !llmConfigured)) && (
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200/80 bg-amber-50/45 px-4 py-1.5 text-xs">
           <div className="flex flex-wrap items-center gap-3">
-            {hasChapters && (
+            {effectiveViewMode === 'clean' && hasChapters && (
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -1281,35 +1473,97 @@ export function ReaderView({
         )}
         renderReader={() => (
           <div className="h-full w-full min-w-0">
-            <ArticlePane
-              documentId={document.id}
-              blocks={currentChapterBlocks}
-              activeSentenceId={activeSentence?.id ?? null}
-              speakingSentenceId={speech.activeSentenceId}
-              highlightedWord={highlightedWord}
-              lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
-              initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
-              initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
-              onRestoredPosition={handleRestoredPosition}
-              onSelectSentence={(sent) => {
-                setSelection(null);
-                setSelectionGrammar([]);
-                setGrammarError(null);
-                setActiveSentence(sent);
-              }}
-              onTextSelection={(payload) => {
-                setSelection(payload);
-                setSelectionGrammar([]);
-                setGrammarError(null);
-                setActiveSentence(null);
-              }}
-              onSpeakSelection={(text) => speech.speakSingleText(text)}
-              onDeepAnalyzeSelection={() => runSelectionAnalysis(false)}
-              onQuoteSelection={handleQuoteSelection}
-              onProgressChange={handleProgressChange}
-              onVisibleBlockIdsChange={setVisibleBlockIds}
-              widthMode={workbench.layout.articleWidthMode}
-            />
+            {effectiveViewMode === 'original' && isPdfOriginal ? (
+              <Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center gap-2 bg-stone-100 text-xs text-stone-500">
+                    <Loader2 className="h-5 w-5 animate-spin text-amber-600" />
+                    <span>正在初始化 PDF 阅读引擎...</span>
+                  </div>
+                }
+              >
+                <LazyPdfDocumentPane
+                  documentId={document.id}
+                  documentTitle={document.title}
+                  rawUrl={api.getDocumentRawUrl(document.id)}
+                  highlightedWord={highlightedWord}
+                  lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
+                  initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
+                  initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
+                  onRestoredPosition={handleRestoredPosition}
+                  onTextSelection={(payload) => {
+                    setSelection(payload);
+                    setSelectionGrammar([]);
+                    setGrammarError(null);
+                    setActiveSentence(null);
+                  }}
+                  onSpeakSelection={(text) => speech.speakSingleText(text)}
+                  onDeepAnalyzeSelection={() => runSelectionAnalysis(false)}
+                  onQuoteSelection={handleQuoteSelection}
+                  onInsertOcrToNote={handleInsertOcrToNote}
+                  onOpenSettings={onOpenSettings}
+                  onProgressChange={handleProgressChange}
+                  onVisiblePageSentencesChange={(pageNum, sents) => {
+                    setOriginalSentences(sents);
+                    setOriginalSourceHint(`第 ${pageNum} 页`);
+                  }}
+                />
+              </Suspense>
+            ) : effectiveViewMode === 'original' ? (
+              <RichOriginalPane
+                documentId={document.id}
+                highlightedWord={highlightedWord}
+                lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
+                initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
+                initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
+                widthMode={workbench.layout.articleWidthMode}
+                onRestoredPosition={handleRestoredPosition}
+                onTextSelection={(payload) => {
+                  setSelection(payload);
+                  setSelectionGrammar([]);
+                  setGrammarError(null);
+                  setActiveSentence(null);
+                }}
+                onSpeakSelection={(text) => speech.speakSingleText(text)}
+                onDeepAnalyzeSelection={() => runSelectionAnalysis(false)}
+                onQuoteSelection={handleQuoteSelection}
+                onProgressChange={handleProgressChange}
+                onActiveSentencesChange={(sents, chapTitle) => {
+                  setOriginalSentences(sents);
+                  setOriginalSourceHint(chapTitle || '保真视图');
+                }}
+              />
+            ) : (
+              <ArticlePane
+                documentId={document.id}
+                blocks={currentChapterBlocks}
+                activeSentenceId={activeSentence?.id ?? null}
+                speakingSentenceId={speech.activeSentenceId}
+                highlightedWord={highlightedWord}
+                lastSavedSentenceId={focusSentenceId || document.lastSentenceId}
+                initialScrollY={focusSentenceId ? 0 : document.lastScrollY ?? 0}
+                initialProgressRatio={focusSentenceId ? 0 : document.progressRatio ?? 0}
+                onRestoredPosition={handleRestoredPosition}
+                onSelectSentence={(sent) => {
+                  setSelection(null);
+                  setSelectionGrammar([]);
+                  setGrammarError(null);
+                  setActiveSentence(sent);
+                }}
+                onTextSelection={(payload) => {
+                  setSelection(payload);
+                  setSelectionGrammar([]);
+                  setGrammarError(null);
+                  setActiveSentence(null);
+                }}
+                onSpeakSelection={(text) => speech.speakSingleText(text)}
+                onDeepAnalyzeSelection={() => runSelectionAnalysis(false)}
+                onQuoteSelection={handleQuoteSelection}
+                onProgressChange={handleProgressChange}
+                onVisibleBlockIdsChange={setVisibleBlockIds}
+                widthMode={workbench.layout.articleWidthMode}
+              />
+            )}
           </div>
         )}
         renderGrammar={(dragHandleProps) => (
@@ -1318,7 +1572,7 @@ export function ReaderView({
             loading={grammarLoading}
             errorMsg={grammarError}
             targetDescription={targetDescription}
-            canAnalyze={chapterSentences.length > 0}
+            canAnalyze={activeSentencePool.length > 0}
             hasSelectionOrFocus={Boolean(selection || activeSentence)}
             onAnalyzeCurrent={(force) => runSelectionAnalysis(Boolean(force))}
             analyzeButtonLabel={
@@ -1350,7 +1604,7 @@ export function ReaderView({
             }}
             isSpeaking={speech.isSpeaking}
             isPaused={speech.isPaused}
-            onSpeakAll={() => speech.speakSentences(chapterSentences, 0)}
+            onSpeakAll={() => speech.speakSentences(activeSentencePool, 0)}
             onSpeakTarget={() => {
               if (selection) speech.speakSingleText(selection.text);
               else if (activeSentence) speech.speakSentences([activeSentence], 0);

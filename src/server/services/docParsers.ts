@@ -702,6 +702,18 @@ export async function parsePdfBuffer(
       chapters: buildPageChaptersIfLong(ocrTexts, slices),
       notice: `扫描版 PDF 已通过 macOS 原生 Vision 离线 OCR 识别 ${ocrResult.processedPages}/${ocrResult.totalPages} 页`,
     };
+  } catch (ocrErr) {
+    // 扫描版 PDF 在 OCR 暂不可用或失败时仍允许保留原版 PDF 直接阅读，用户可框选识图
+    const reason = ocrErr instanceof Error ? ocrErr.message : 'OCR 不可用';
+    const placeholder = parsePlainTextToBlocks(
+      `This document appears to be a scanned or image-based PDF (${pageCount} pages). The original PDF is preserved and ready to read in Original View.\n\nUse the OCR selection tool in the toolbar to extract text, tables, logs, or diagrams from any page region.`
+    );
+    return {
+      title: titleFallback,
+      blocks: reindexBlocks(placeholder),
+      chapters: [],
+      notice: `已保留原版扫描 PDF（共 ${pageCount} 页）可直接阅读；自动 OCR 跳过（${reason.slice(0, 120)}），可在原文档视图点「识图」框选提取。`,
+    };
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
