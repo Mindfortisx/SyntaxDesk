@@ -5,6 +5,15 @@ All notable changes to **SyntaxDesk** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.10] - 2026-12-25
+
+### Added
+- **全格式原文档保真阅读（PDF / DOCX / EPUB / HTML / Markdown）**：上传文件原子留存原始文件并默认进入「原文档」视图，顶栏支持随时切换「纯净精读」与老文档补绑原文件；PDF 采用 `pdfjs-dist` 原版高清渲染、离线内置 CMap 与标准字体、大纲目录跳转与适宽/整页缩放；DOCX/EPUB/HTML/Markdown 服务端安全消毒后保真排版，支持 EPUB 章节导航与滚动记忆；存储目录迁移同步拷贝原文件。
+- **PDF 精准交互、双栏点句与区域识图**：移植透明文字层防飞选守护与内链/外链热区（支持站内跳转返回栈及桌面端系统浏览器安全打开外链）；新增双栏感知与段落边界切分的「点句」模式；基于真实 DOM `Range.getClientRects()` 实现双击单词像素级底色定位与左栏词表联动高亮；自动识别扫描/乱码页并提供 Canvas 裁图接入框选识图 OCR。
+
+### Security
+- **清理生产依赖上游安全告警**：通过 `pnpm-workspace.yaml` 精准配置 `overrides`，将 `hono`（`4.13.28`）、`axios`（`1.23.0`）、`css-what`（`8.1.0`）、`domutils`（`4.1.2`）升级至补丁安全版本，`pnpm audit --prod` 11 条告警全部清零。
+
 ## [0.1.9] - 2026-12-22
 
 ### Added
